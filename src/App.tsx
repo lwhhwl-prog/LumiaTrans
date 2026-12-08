@@ -1,0 +1,963 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, AlertCircle } from 'lucide-react';
+import { SelectionStage } from './components/SelectionStage';
+import { DocumentReader } from './components/DocumentReader';
+import { CrystalPopover, type PopoverAnchor } from './components/CrystalPopover';
+import { ConfigStudio } from './components/ConfigStudio';
+import { ExtensionInspector } from './components/ExtensionInspector';
+import {
+  DEFAULT_ENDPOINTS,
+  DEFAULT_GEMINI_TTS_ENDPOINT,
+  MODEL_OPTIONS,
+  type ExtensionConfig,
+  type ProviderId,
+  type ServerCapabilities,
+  type TranslationResult,
+} from './types';
+import { segmentMixedBilingualText } from './lib/bilingualTts';
+
+const MAX_CLIENT_AUDIO_CACHE = 30;
+const MAX_CLIENT_TRANSLATE_CACHE = 120;
+
+// Fast table-driven IEEE 802.3 CRC-32 for client-side ZIP download integrity verification
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function computeClientCrc32Hex(bytes: Uint8Array): string {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return ((crc ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0');
+}
+
+function verifyZipBytes(
+  bytes: Uint8Array,
+  expectedSize?: number | null,
+  expectedCrc32?: string | null,
+): { ok: true; crc32: string } | { ok: false; reason: string } {
+  if (bytes.length < 22) {
+    return { ok: false, reason: '压缩包长度异常（不足 22 字节）' };
+  }
+  if (expectedSize && bytes.length !== expectedSize) {
+    return { ok: false, reason: `压缩包字节数不匹配（预期 ${expectedSize}，实际 ${bytes.length}）` };
+  }
+  // Verify PK\x03\x04 Local File Header signature
+  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
+    return { ok: false, reason: '文件头不是有效的 ZIP 魔数（PK\\x03\\x04）' };
+  }
+  // Scan backwards up to 65557 bytes for EOCD signature PK\x05\x06
+  const minPos = Math.max(0, bytes.length - 65557);
+  let eocdPos = -1;
+  for (let i = bytes.length - 22; i >= minPos; i--) {
+    if (bytes[i] === 0x50 && bytes[i + 1] === 0x4b && bytes[i + 2] === 0x05 && bytes[i + 3] === 0x06) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos === -1) {
+    return { ok: false, reason: '缺少 ZIP 中央目录结束标记（EOCD）' };
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const totalEntries = view.getUint16(eocdPos + 10, true);
+  const cdSize = view.getUint32(eocdPos + 12, true);
+  const cdOffset = view.getUint32(eocdPos + 16, true);
+  if (totalEntries === 0 || cdOffset + cdSize > eocdPos) {
+    return { ok: false, reason: 'ZIP 中央目录索引损坏' };
+  }
+  const actualCrc32 = computeClientCrc32Hex(bytes);
+  if (expectedCrc32 && actualCrc32 !== expectedCrc32.toLowerCase()) {
+    return { ok: false, reason: `CRC-32 校验失败（预期 ${expectedCrc32}，实际 ${actualCrc32}）` };
+  }
+  return { ok: true, crc32: actualCrc32 };
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = window.atob(b64);
+  const len = bin.length;
+  const out = new Uint8Array(new ArrayBuffer(len));
+  for (let i = 0; i < len; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+interface ClientTranslateCacheEntry {
+  translatedText: string;
+  sourceLang: string;
+  targetLang: string;
+  model: string;
+}
+
+const DEFAULT_CONFIG: ExtensionConfig = {
+  provider: 'deepseek',
+  geminiModel: 'gemini-3.1-flash-lite',
+  deepseekModel: 'deepseek-flash',
+  deepseekThinking: 'disabled',
+  qwenModel: 'qwen3.8-flash',
+  qwenThinking: 'disabled',
+  youdaoDomain: 'general',
+  geminiEndpoint: DEFAULT_ENDPOINTS.gemini,
+  deepseekEndpoint: DEFAULT_ENDPOINTS.deepseek,
+  qwenEndpoint: DEFAULT_ENDPOINTS.qwen,
+  youdaoEndpoint: DEFAULT_ENDPOINTS.youdao,
+  targetLang: 'zh-CN',
+  style: 'natural',
+  triggerMode: 'icon',
+  theme: 'adaptive',
+  ttsEngine: 'google-cloud-tts',
+  geminiTtsModel: 'gemini-3.8-flash-lite-tts',
+  geminiTtsEndpoint: DEFAULT_GEMINI_TTS_ENDPOINT,
+  ttsStylePrompt: '',
+  voicePersona: 'Kore',
+  speakingRate: 1.0,
+  pitch: 0,
+};
+
+const STUDIO_CONFIG_KEY = 'lumina_studio_config_v1';
+const STUDIO_THEME_KEY = 'lumina_studio_theme_v1';
+
+function loadSavedConfig(): ExtensionConfig {
+  try {
+    const raw = window.localStorage.getItem(STUDIO_CONFIG_KEY);
+    if (!raw) return DEFAULT_CONFIG;
+    const parsed = JSON.parse(raw) as Partial<ExtensionConfig>;
+    return {
+      ...DEFAULT_CONFIG,
+      ...parsed,
+      provider:
+        parsed.provider && ['gemini', 'deepseek', 'qwen', 'youdao'].includes(parsed.provider)
+          ? parsed.provider
+          : DEFAULT_CONFIG.provider,
+      targetLang: parsed.targetLang === 'en-US' || parsed.targetLang === 'zh-CN' ? parsed.targetLang : DEFAULT_CONFIG.targetLang,
+      ttsEngine:
+        parsed.ttsEngine === 'gemini-tts' || parsed.ttsEngine === 'google-cloud-tts'
+          ? parsed.ttsEngine
+          : DEFAULT_CONFIG.ttsEngine,
+    };
+  } catch {
+    return DEFAULT_CONFIG;
+  }
+}
+
+function loadSavedDark(): boolean {
+  try {
+    const raw = window.localStorage.getItem(STUDIO_THEME_KEY);
+    if (raw === 'dark') return true;
+    if (raw === 'light') return false;
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export default function App() {
+  const [config, setConfig] = useState<ExtensionConfig>(() => loadSavedConfig());
+  const [isDark, setIsDark] = useState<boolean>(() => loadSavedDark());
+  const [activeNav, setActiveNav] = useState<'playground' | 'reader' | 'studio' | 'source'>('playground');
+  const [capabilities, setCapabilities] = useState<ServerCapabilities | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadToast, setDownloadToast] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
+  const downloadToastTimerRef = useRef<number | null>(null);
+
+  // Popover state
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const popoverOpenRef = useRef(false);
+  const [popoverAnchor, setPopoverAnchor] = useState<PopoverAnchor>({ x: 120, y: 200 });
+  const [pinned, setPinned] = useState(false);
+  const [sourceText, setSourceText] = useState('');
+  const [translatedText, setTranslatedText] = useState('');
+  const [sourceLang, setSourceLang] = useState('en-US');
+  const [targetLang, setTargetLang] = useState('zh-CN');
+  const [activePopoverProvider, setActivePopoverProvider] = useState<ProviderId>(() => loadSavedConfig().provider);
+  const [elapsedMs, setElapsedMs] = useState<number | null>(null);
+  const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const [missingEnvProvider, setMissingEnvProvider] = useState<ProviderId | null>(null);
+  const [history, setHistory] = useState<TranslationResult[]>([]);
+
+  // Request concurrency guards + 120-entry true-LRU translation cache (0ms repeat hits)
+  const translateAbortRef = useRef<AbortController | null>(null);
+  const translateSeqRef = useRef<number>(0);
+  const clientTranslateCache = useRef<Map<string, ClientTranslateCacheEntry>>(new Map());
+
+  // Audio playback + bounded true-LRU client-side audio cache (<5ms replay, zero leak)
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const utterancesRef = useRef<SpeechSynthesisUtterance[]>([]);
+  const clientAudioCache = useRef<Map<string, { dataUrl: string; engine: string }>>(new Map());
+  const [speakingRole, setSpeakingRole] = useState<'source' | 'target' | null>(null);
+  const speakingRoleRef = useRef<'source' | 'target' | null>(null);
+  const [loadingAudioRole, setLoadingAudioRole] = useState<'source' | 'target' | null>(null);
+  const [speakingHistoryKey, setSpeakingHistoryKey] = useState<string | null>(null);
+  const [auditioningLang, setAuditioningLang] = useState<'en' | 'zh' | 'mix' | null>(null);
+  const [ttsEngineLabel, setTtsEngineLabel] = useState('Google Cloud TTS');
+
+  useEffect(() => {
+    popoverOpenRef.current = popoverOpen;
+  }, [popoverOpen]);
+
+  useEffect(() => {
+    speakingRoleRef.current = speakingRole;
+  }, [speakingRole]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDark);
+    try {
+      window.localStorage.setItem(STUDIO_THEME_KEY, isDark ? 'dark' : 'light');
+    } catch {
+      // ignore
+    }
+  }, [isDark]);
+
+  // Persist Web Studio config cleanly so preferred model/voice survive reload
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STUDIO_CONFIG_KEY, JSON.stringify(config));
+    } catch {
+      // ignore
+    }
+  }, [config]);
+
+  // Zero-layout-thrash IntersectionObserver scroll-spy for header navigation
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return;
+    const ids: Array<'playground' | 'reader' | 'studio' | 'source'> = ['playground', 'reader', 'studio', 'source'];
+    const els = ids.map((id) => document.getElementById(id)).filter((el): el is HTMLElement => Boolean(el));
+    if (els.length === 0) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((e) => e.isIntersecting)
+          .sort((a, b) => b.intersectionRatio - a.intersectionRatio);
+        if (visible[0]?.target?.id) {
+          setActiveNav(visible[0].target.id as 'playground' | 'reader' | 'studio' | 'source');
+        }
+      },
+      { rootMargin: '-25% 0px -55% 0px', threshold: [0.05, 0.25, 0.5] },
+    );
+    els.forEach((el) => observer.observe(el));
+    return () => observer.disconnect();
+  }, []);
+
+  // Warm up browser speech synthesis voices once (prevents Chrome cold-start empty voice list)
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.getVoices();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  // Fetch server capabilities ONCE on mount (fixes redundant network fetches on TTS switches)
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch('/api/capabilities', { signal: controller.signal })
+      .then((r) => r.json())
+      .then((data: ServerCapabilities) => {
+        setCapabilities(data);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+
+  // Derive default TTS engine label locally from cached capabilities + config
+  useEffect(() => {
+    setTtsEngineLabel(
+      config.ttsEngine === 'gemini-tts'
+        ? capabilities && !capabilities.geminiTtsReady
+          ? '系统自带语音（未配置 Gemini-TTS）'
+          : `Gemini-TTS · ${config.geminiTtsModel}`
+        : capabilities && !capabilities.googleCloudTts
+          ? '系统自带语音（未配置 GCP TTS）'
+          : 'Google Cloud TTS',
+    );
+  }, [capabilities, config.ttsEngine, config.geminiTtsModel]);
+
+  const stopAudio = useCallback(() => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.onended = null;
+      audioRef.current.onerror = null;
+      audioRef.current = null;
+    }
+    utterancesRef.current = [];
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingRole(null);
+    setLoadingAudioRole(null);
+    setSpeakingHistoryKey(null);
+    setAuditioningLang(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      translateAbortRef.current?.abort();
+      if (downloadToastTimerRef.current !== null) window.clearTimeout(downloadToastTimerRef.current);
+      stopAudio();
+    };
+  }, [stopAudio]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && popoverOpenRef.current) {
+        setPopoverOpen(false);
+        if (speakingRoleRef.current !== null) stopAudio();
+      }
+    };
+    const handleMouseDown = () => {
+      if (popoverOpenRef.current && !pinned) {
+        setPopoverOpen(false);
+        if (speakingRoleRef.current !== null) stopAudio();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('mousedown', handleMouseDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('mousedown', handleMouseDown);
+    };
+  }, [pinned, stopAudio]);
+
+  const getModelForProvider = useCallback(
+    (provider: ProviderId) => {
+      if (provider === 'gemini') return config.geminiModel;
+      if (provider === 'deepseek') return config.deepseekModel;
+      if (provider === 'qwen') return config.qwenModel;
+      return config.youdaoDomain;
+    },
+    [config.geminiModel, config.deepseekModel, config.qwenModel, config.youdaoDomain],
+  );
+
+  const getEndpointForProvider = useCallback(
+    (provider: ProviderId) => {
+      if (provider === 'gemini') return config.geminiEndpoint;
+      if (provider === 'deepseek') return config.deepseekEndpoint;
+      if (provider === 'qwen') return config.qwenEndpoint;
+      return config.youdaoEndpoint;
+    },
+    [config.geminiEndpoint, config.deepseekEndpoint, config.qwenEndpoint, config.youdaoEndpoint],
+  );
+
+  const runTranslation = useCallback(
+    async (text: string, providerOverride?: ProviderId, targetLangOverride?: string) => {
+      const chosenProvider = providerOverride || config.provider;
+      const desiredTarget = targetLangOverride || config.targetLang;
+      const model = getModelForProvider(chosenProvider);
+      const endpoint = getEndpointForProvider(chosenProvider);
+
+      // Abort any previous in-flight translation to eliminate race conditions
+      translateAbortRef.current?.abort();
+      const seq = ++translateSeqRef.current;
+
+      setSourceText(text);
+      setActivePopoverProvider(chosenProvider);
+      setTranslateError(null);
+      setMissingEnvProvider(null);
+      stopAudio();
+
+      // O(1) true-LRU cache lookup for instant 0ms repeat translations & provider toggling
+      const cacheKey = `${chosenProvider}|${model}|${endpoint}|${config.deepseekThinking}|${config.qwenThinking}|${desiredTarget}|${config.style}|${text}`;
+      const cached = clientTranslateCache.current.get(cacheKey);
+      if (cached) {
+        clientTranslateCache.current.delete(cacheKey);
+        clientTranslateCache.current.set(cacheKey, cached);
+        setTranslatedText(cached.translatedText);
+        setSourceLang(cached.sourceLang);
+        setTargetLang(cached.targetLang);
+        setElapsedMs(0);
+        setTranslating(false);
+        return;
+      }
+
+      const controller = new AbortController();
+      translateAbortRef.current = controller;
+      setTranslatedText('');
+      setElapsedMs(null);
+      setTranslating(true);
+
+      try {
+        const res = await fetch('/api/translate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            text,
+            provider: chosenProvider,
+            model,
+            endpoint,
+            deepseekThinking: config.deepseekThinking,
+            qwenThinking: config.qwenThinking,
+            targetLang: desiredTarget,
+            style: config.style,
+          }),
+        });
+        const data = await res.json();
+        if (seq !== translateSeqRef.current) return;
+
+        if (!res.ok) {
+          setTranslateError(data.error || '翻译服务暂时不可用');
+          if (data.missingEnv) {
+            setMissingEnvProvider(chosenProvider);
+          }
+          return;
+        }
+
+        const resolvedSourceLang = data.sourceLang || 'en-US';
+        const resolvedTargetLang = data.targetLang || desiredTarget;
+        const resolvedModel = data.model || model;
+
+        clientTranslateCache.current.set(cacheKey, {
+          translatedText: data.translatedText,
+          sourceLang: resolvedSourceLang,
+          targetLang: resolvedTargetLang,
+          model: resolvedModel,
+        });
+        if (clientTranslateCache.current.size > MAX_CLIENT_TRANSLATE_CACHE) {
+          const oldest = clientTranslateCache.current.keys().next().value;
+          if (oldest) clientTranslateCache.current.delete(oldest);
+        }
+
+        setTranslatedText(data.translatedText);
+        setSourceLang(resolvedSourceLang);
+        setTargetLang(resolvedTargetLang);
+        setElapsedMs(typeof data.elapsedMs === 'number' ? data.elapsedMs : null);
+        setHistory((prev) => [
+          {
+            sourceText: text,
+            translatedText: data.translatedText,
+            sourceLang: resolvedSourceLang,
+            targetLang: resolvedTargetLang,
+            provider: chosenProvider,
+            model: resolvedModel,
+            elapsedMs: data.elapsedMs || 0,
+            timestamp: Date.now(),
+          },
+          ...prev.filter((item) => item.sourceText !== text).slice(0, 7),
+        ]);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (seq !== translateSeqRef.current) return;
+        setTranslateError('网络请求异常，请稍后重试。');
+      } finally {
+        if (seq === translateSeqRef.current) {
+          setTranslating(false);
+        }
+      }
+    },
+    [
+      config.provider,
+      config.targetLang,
+      config.style,
+      config.deepseekThinking,
+      config.qwenThinking,
+      getEndpointForProvider,
+      getModelForProvider,
+      stopAudio,
+    ],
+  );
+
+  const handleTriggerTranslate = useCallback(
+    (text: string, anchor: PopoverAnchor) => {
+      setPopoverAnchor(anchor);
+      setPopoverOpen(true);
+      runTranslation(text);
+    },
+    [runTranslation],
+  );
+
+  const playTtsAudio = useCallback(
+    async (
+      text: string,
+      lang: string,
+      opts: { role?: 'source' | 'target'; historyKey?: string; auditionLang?: 'en' | 'zh' | 'mix' },
+    ) => {
+      if (!text.trim()) return;
+
+      if (opts.role && speakingRole === opts.role) {
+        stopAudio();
+        return;
+      }
+      if (opts.historyKey && speakingHistoryKey === opts.historyKey) {
+        stopAudio();
+        return;
+      }
+      if (opts.auditionLang && auditioningLang === opts.auditionLang) {
+        stopAudio();
+        return;
+      }
+
+      stopAudio();
+      const cacheKey = `${config.ttsEngine}|${config.ttsEngine === 'gemini-tts' ? config.geminiTtsModel : 'chirp3'}|${config.voicePersona}|${config.speakingRate}|${config.ttsStylePrompt.trim()}|${text}`;
+
+      if (opts.role) setLoadingAudioRole(opts.role);
+      if (opts.historyKey) setSpeakingHistoryKey(opts.historyKey);
+      if (opts.auditionLang) setAuditioningLang(opts.auditionLang);
+
+      const speakWithBrowserFallback = (label: string) => {
+        if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+          stopAudio();
+          return;
+        }
+        window.speechSynthesis.cancel();
+        const voices = window.speechSynthesis.getVoices();
+        const pickBrowserVoice = (prefix: 'zh' | 'en') =>
+          voices.find(
+            (v) =>
+              v.lang.toLowerCase().startsWith(prefix) &&
+              /natural|enhanced|google|samantha|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i.test(v.name),
+          ) || voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+
+        const segments = segmentMixedBilingualText(text, {
+          zhVoiceIsChirp3: false,
+          bilingualMix: true,
+        });
+        const queue = segments.length > 0 ? segments : [{ lang: lang.startsWith('zh') ? 'zh-CN' : 'en-US', text, pauseAfterMs: 0 }];
+
+        setTtsEngineLabel(queue.length > 1 ? `${label}·中英分语种` : label);
+        if (opts.role) {
+          setLoadingAudioRole(null);
+          setSpeakingRole(opts.role);
+        }
+
+        const retained: SpeechSynthesisUtterance[] = [];
+        queue.forEach((seg, idx) => {
+          const utterance = new SpeechSynthesisUtterance(seg.text);
+          const targetPrefix = seg.lang.startsWith('zh') ? 'zh' : 'en';
+          utterance.lang = seg.lang;
+          utterance.rate = Math.min(1.5, Math.max(0.7, config.speakingRate));
+          const preferredVoice = pickBrowserVoice(targetPrefix);
+          if (preferredVoice) utterance.voice = preferredVoice;
+          if (idx === queue.length - 1) {
+            utterance.onend = () => stopAudio();
+          }
+          utterance.onerror = () => stopAudio();
+          retained.push(utterance);
+          window.speechSynthesis.speak(utterance);
+        });
+        utterancesRef.current = retained;
+      };
+
+      try {
+        // Bounded true-LRU lookup (promote accessed key to most-recently-used)
+        const cache = clientAudioCache.current;
+        let entry = cache.get(cacheKey);
+        if (entry) {
+          cache.delete(cacheKey);
+          cache.set(cacheKey, entry);
+        } else {
+          const res = await fetch('/api/tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text,
+              lang,
+              ttsEngine: config.ttsEngine,
+              geminiTtsModel: config.geminiTtsModel,
+              ttsStylePrompt: config.ttsStylePrompt,
+              voicePersona: config.voicePersona,
+              speakingRate: config.speakingRate,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.audioContent) {
+            if (res.status === 429 || data.fallbackToBrowserSpeech) {
+              speakWithBrowserFallback(data.quotaExceeded ? '系统语音（预览免费额度已满）' : '系统语音');
+              return;
+            }
+            throw new Error(data.error || '语音合成失败');
+          }
+          entry = {
+            dataUrl: `data:${data.mimeType || 'audio/mp3'};base64,${data.audioContent}`,
+            engine:
+              data.engine === 'google-cloud-tts'
+                ? data.bilingualStitched
+                  ? `Google Cloud TTS · ${config.voicePersona} 并行拼接`
+                  : `Google Cloud TTS · ${config.voicePersona}`
+                : data.engine === 'gemini-tts'
+                  ? `Gemini-TTS (${data.model || config.geminiTtsModel}) · ${config.voicePersona}`
+                  : 'Gemini-TTS',
+          };
+          cache.set(cacheKey, entry);
+          if (cache.size > MAX_CLIENT_AUDIO_CACHE) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey) cache.delete(oldestKey);
+          }
+        }
+
+        setTtsEngineLabel(entry.engine);
+        const audio = new Audio(entry.dataUrl);
+        audioRef.current = audio;
+
+        if (opts.role) {
+          setLoadingAudioRole(null);
+          setSpeakingRole(opts.role);
+        }
+
+        audio.onended = () => stopAudio();
+        audio.onerror = () => stopAudio();
+        await audio.play();
+      } catch {
+        speakWithBrowserFallback('系统语音');
+      }
+    },
+    [
+      auditioningLang,
+      config.geminiTtsModel,
+      config.speakingRate,
+      config.ttsEngine,
+      config.ttsStylePrompt,
+      config.voicePersona,
+      speakingHistoryKey,
+      speakingRole,
+      stopAudio,
+    ],
+  );
+
+  const showDownloadToast = useCallback((kind: 'ok' | 'error', message: string) => {
+    setDownloadToast({ kind, message });
+    if (downloadToastTimerRef.current !== null) window.clearTimeout(downloadToastTimerRef.current);
+    downloadToastTimerRef.current = window.setTimeout(() => {
+      downloadToastTimerRef.current = null;
+      setDownloadToast(null);
+    }, 4500);
+  }, []);
+
+  const handleDownloadExtension = useCallback(async () => {
+    setDownloading(true);
+    const payload = JSON.stringify({
+      provider: config.provider,
+      geminiModel: config.geminiModel,
+      deepseekModel: config.deepseekModel,
+      deepseekThinking: config.deepseekThinking,
+      qwenModel: config.qwenModel,
+      qwenThinking: config.qwenThinking,
+      youdaoDomain: config.youdaoDomain,
+      geminiEndpoint: config.geminiEndpoint,
+      deepseekEndpoint: config.deepseekEndpoint,
+      qwenEndpoint: config.qwenEndpoint,
+      youdaoEndpoint: config.youdaoEndpoint,
+      targetLang: config.targetLang,
+      style: config.style,
+      triggerMode: config.triggerMode,
+      theme: isDark ? 'dark' : config.theme,
+      ttsEngine: config.ttsEngine,
+      geminiTtsModel: config.geminiTtsModel,
+      geminiTtsEndpoint: config.geminiTtsEndpoint,
+      ttsStylePrompt: config.ttsStylePrompt,
+      voicePersona: config.voicePersona,
+      speakingRate: config.speakingRate,
+    });
+
+    try {
+      let verifiedBytes: Uint8Array<ArrayBuffer> | null = null;
+      let extVersion = '1.5.0';
+      let verifiedCrc32 = '';
+
+      // Primary path: direct binary download with client-side PK magic + EOCD + CRC-32 validation
+      try {
+        const res = await fetch('/api/extension/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        });
+        if (res.ok) {
+          extVersion = res.headers.get('X-Lumina-Version') || extVersion;
+          const expectedSize = Number(res.headers.get('X-Lumina-Zip-Size')) || null;
+          const expectedCrc = res.headers.get('X-Lumina-Zip-Crc32');
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          const check = verifyZipBytes(bytes, expectedSize, expectedCrc);
+          if (check.ok) {
+            verifiedBytes = bytes;
+            verifiedCrc32 = check.crc32;
+          }
+        }
+      } catch {
+        // Fall through to proxy-immune Base64 JSON transport
+      }
+
+      // Automatic fallback: proxy-immune JSON Base64 transport if binary stream was altered
+      if (!verifiedBytes) {
+        const b64Res = await fetch('/api/extension/download?encoding=base64', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        });
+        if (!b64Res.ok) {
+          showDownloadToast('error', '扩展包打包失败，请稍后重试。');
+          return;
+        }
+        const json = (await b64Res.json()) as {
+          version?: string;
+          byteLength?: number;
+          crc32?: string;
+          base64?: string;
+        };
+        if (!json.base64) {
+          showDownloadToast('error', '未收到有效的扩展包数据，请重试。');
+          return;
+        }
+        extVersion = json.version || extVersion;
+        const decoded = decodeBase64ToBytes(json.base64);
+        const check = verifyZipBytes(decoded, json.byteLength || null, json.crc32 || null);
+        if (!check.ok) {
+          showDownloadToast('error', `扩展包完整性校验未通过：${check.reason}`);
+          return;
+        }
+        verifiedBytes = decoded;
+        verifiedCrc32 = check.crc32;
+      }
+
+      const blob = new Blob([verifiedBytes], { type: 'application/zip' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Lumina-Translate-Extension-v${extVersion}.zip`;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, 30_000);
+
+      const kb = (verifiedBytes.byteLength / 1024).toFixed(0);
+      showDownloadToast('ok', `已通过 CRC-32 校验（${verifiedCrc32.toUpperCase()} · ${kb} KB），解压即可加载`);
+    } catch {
+      showDownloadToast('error', '下载过程中网络中断，请点击重试。');
+    } finally {
+      setDownloading(false);
+    }
+  }, [config, isDark, showDownloadToast]);
+
+  const handleConfigChange = useCallback((patch: Partial<ExtensionConfig>) => {
+    setConfig((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleToggleDark = useCallback(() => {
+    setIsDark((d) => !d);
+  }, []);
+
+  const handleToggleDirection = useCallback(() => {
+    const nextTarget = config.targetLang.startsWith('zh') ? 'en-US' : 'zh-CN';
+    setConfig((prev) => ({ ...prev, targetLang: nextTarget }));
+    if (popoverOpen && sourceText) {
+      runTranslation(translatedText || sourceText, activePopoverProvider, nextTarget);
+    }
+  }, [activePopoverProvider, config.targetLang, popoverOpen, runTranslation, sourceText, translatedText]);
+
+  const handleSpeakHistory = useCallback(
+    (text: string, lang: string, historyKey?: string) => {
+      playTtsAudio(text, lang, { historyKey });
+    },
+    [playTtsAudio],
+  );
+
+  const handleAuditionVoice = useCallback(
+    (langKey: 'en' | 'zh' | 'mix', text: string, lang: string) =>
+      playTtsAudio(text, lang, { auditionLang: langKey }),
+    [playTtsAudio],
+  );
+
+  const handleTogglePin = useCallback(() => setPinned((p) => !p), []);
+
+  const handleClosePopover = useCallback(() => {
+    setPopoverOpen(false);
+    stopAudio();
+  }, [stopAudio]);
+
+  const handleSwitchPopoverProvider = useCallback(
+    (nextProvider: ProviderId) => {
+      setConfig((prev) => ({ ...prev, provider: nextProvider }));
+      if (sourceText) {
+        runTranslation(sourceText, nextProvider);
+      }
+    },
+    [runTranslation, sourceText],
+  );
+
+  const handleSwapPopoverDirection = useCallback(() => {
+    const nextTarget = targetLang.startsWith('zh') ? 'en-US' : 'zh-CN';
+    setConfig((prev) => ({ ...prev, targetLang: nextTarget }));
+    const nextSource = translatedText || sourceText;
+    if (nextSource) {
+      runTranslation(nextSource, activePopoverProvider, nextTarget);
+    }
+  }, [activePopoverProvider, runTranslation, sourceText, targetLang, translatedText]);
+
+  const handleOpenSettings = useCallback(() => {
+    setPopoverOpen(false);
+    document.getElementById('studio')?.scrollIntoView({ behavior: 'smooth' });
+  }, []);
+
+  const handleSpeakPopover = useCallback(
+    (role: 'source' | 'target') => {
+      const text = role === 'source' ? sourceText : translatedText;
+      const lang = role === 'source' ? sourceLang : targetLang;
+      playTtsAudio(text, lang, { role });
+    },
+    [playTtsAudio, sourceLang, sourceText, targetLang, translatedText],
+  );
+
+  const activeModelMeta = useMemo(
+    () =>
+      MODEL_OPTIONS[activePopoverProvider].find((m) => m.id === getModelForProvider(activePopoverProvider))?.label ||
+      getModelForProvider(activePopoverProvider),
+    [activePopoverProvider, getModelForProvider],
+  );
+
+  return (
+    <div className="liquid-canvas min-h-screen text-[#111318] dark:text-[#f4f6fa] transition-colors duration-200">
+      {/* Top Bar Contract: 1-line wordmark — 4 concise single-line nav links — 1 primary CTA */}
+      <header className="liquid-glass-bar sticky top-0 z-30">
+        <div className="mx-auto max-w-[1160px] px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+          <a
+            href="#playground"
+            className="font-display text-[18px] font-semibold tracking-[-0.025em] text-slate-950 dark:text-white whitespace-nowrap shrink-0"
+          >
+            Lumina
+          </a>
+
+          <nav className="hidden md:flex items-center gap-7 text-[13.5px] font-medium text-slate-600 dark:text-slate-300" aria-label="主导航">
+            {(
+              [
+                { id: 'playground', label: '划词体验' },
+                { id: 'reader', label: '文档对照' },
+                { id: 'studio', label: '模型与语音' },
+                { id: 'source', label: '扩展源码' },
+              ] as const
+            ).map((item) => (
+              <a
+                key={item.id}
+                href={`#${item.id}`}
+                onClick={() => setActiveNav(item.id)}
+                className={`relative py-1 transition-colors whitespace-nowrap shrink-0 ${
+                  activeNav === item.id
+                    ? 'text-slate-950 dark:text-white'
+                    : 'hover:text-slate-950 dark:hover:text-white'
+                }`}
+              >
+                {item.label}
+                <span
+                  aria-hidden="true"
+                  className={`absolute left-0 right-0 -bottom-0.5 h-[1.5px] rounded-full bg-[#0071e3] dark:bg-[#4ea5ff] transition-all duration-200 origin-center ${
+                    activeNav === item.id ? 'opacity-100 scale-x-100' : 'opacity-0 scale-x-0'
+                  }`}
+                />
+              </a>
+            ))}
+          </nav>
+
+          <button
+            type="button"
+            onClick={handleDownloadExtension}
+            disabled={downloading}
+            className="px-4 py-2 rounded-xl text-xs font-medium bg-slate-950 text-white hover:bg-slate-800 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            {downloading ? '打包中…' : '下载插件 .zip'}
+          </button>
+        </div>
+      </header>
+
+      <main>
+        <SelectionStage
+          config={config}
+          isDark={isDark}
+          onToggleDark={handleToggleDark}
+          onToggleDirection={handleToggleDirection}
+          onTriggerTranslate={handleTriggerTranslate}
+          onDownloadExtension={handleDownloadExtension}
+          downloading={downloading}
+          history={history}
+          speakingHistoryKey={speakingHistoryKey}
+          onSpeakText={handleSpeakHistory}
+        />
+
+        <DocumentReader
+          config={config}
+          onConfigChange={handleConfigChange}
+          onSpeakText={handleSpeakHistory}
+          speakingKey={speakingHistoryKey}
+        />
+
+        <ConfigStudio
+          config={config}
+          capabilities={capabilities}
+          onChange={handleConfigChange}
+          onAuditionVoice={handleAuditionVoice}
+          auditioningLang={auditioningLang}
+          ttsEngineLabel={ttsEngineLabel}
+        />
+
+        <ExtensionInspector
+          onDownloadExtension={handleDownloadExtension}
+          downloading={downloading}
+        />
+      </main>
+
+      <footer className="border-t border-slate-900/[0.06] dark:border-white/[0.08] py-8">
+        <div className="mx-auto max-w-[1160px] px-6 lg:px-8 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
+          <span>Lumina Translate · Chrome Manifest V3 划词翻译扩展</span>
+          <span>DeepSeek · Gemini · Qwen · 有道翻译 · Google Cloud TTS / Gemini-TTS</span>
+        </div>
+      </footer>
+
+      {/* Floating Apple Liquid Glass Translation Popover */}
+      <CrystalPopover
+        visible={popoverOpen}
+        anchor={popoverAnchor}
+        sourceText={sourceText}
+        translatedText={translatedText}
+        sourceLang={sourceLang}
+        targetLang={targetLang}
+        provider={activePopoverProvider}
+        modelLabel={activeModelMeta}
+        elapsedMs={elapsedMs}
+        loading={translating}
+        error={translateError}
+        missingEnvProvider={missingEnvProvider}
+        pinned={pinned}
+        speakingRole={speakingRole}
+        loadingAudioRole={loadingAudioRole}
+        ttsEngineLabel={ttsEngineLabel}
+        onTogglePin={handleTogglePin}
+        onClose={handleClosePopover}
+        onSwitchProvider={handleSwitchPopoverProvider}
+        onSwapDirection={handleSwapPopoverDirection}
+        onOpenSettings={handleOpenSettings}
+        onSpeak={handleSpeakPopover}
+      />
+
+      {/* Verified ZIP Download Status Toast */}
+      {downloadToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`crystal-popover fixed bottom-5 right-5 z-50 max-w-sm rounded-2xl px-4 py-3 text-xs font-medium flex items-center gap-2.5 ${
+            downloadToast.kind === 'error'
+              ? 'text-rose-700 dark:text-rose-200'
+              : 'text-slate-800 dark:text-slate-100'
+          }`}
+        >
+          {downloadToast.kind === 'error' ? (
+            <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" aria-hidden="true" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+          )}
+          <span>{downloadToast.message}</span>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,1214 @@
+// Lumina Translate v1.5.0 — Standalone Bilingual Document Reader Controller
+// 100% XSS-safe DOM rendering (textContent only), bidirectional highlight, contextual deep explain & TTS
+
+let settings = { ...globalThis.LUMINA_DEFAULTS };
+let currentDoc = null;
+let translations = {};
+let sentenceMap = new Map();
+let paragraphMap = new Map();
+let spanIndex = new Map(); // sid -> { source: HTMLSpanElement, target: HTMLSpanElement }
+let activeSids = [];
+let prevActiveSids = new Set();
+let prevHoveredSid = null;
+let prevSpotKey = '';
+let spotlight = null; // { targetSide: 'source'|'target', sid: string, phrase: string }
+let inFlightPids = new Set();
+let translateAllRunning = false;
+let currentDocCacheKey = '';
+let intersectionObserver = null;
+let cacheSaveTimer = null;
+let explainSeq = 0;
+
+let activeAudio = null;
+let activeAudioBlobUrl = null;
+let activeUtterances = [];
+let audioReqSeq = 0;
+let activePointerCleanup = null;
+let currentExplainSelection = { text: '', side: 'target' };
+try {
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    window.speechSynthesis.getVoices();
+  }
+} catch {
+  // ignore
+}
+
+const $ = (id) => document.getElementById(id);
+
+const docMetaChip = $('docMetaChip');
+const fileInput = $('fileInput');
+const openFileBtn = $('openFileBtn');
+const swapDirBtn = $('swapDirBtn');
+const providerSelect = $('providerSelect');
+const translateAllBtn = $('translateAllBtn');
+const popoutWinBtn = $('popoutWinBtn');
+const openOptionsBtn = $('openOptionsBtn');
+const progressFill = $('progressFill');
+const statusBanner = $('statusBanner');
+const workspace = $('workspace');
+const wsResizeLeft = $('wsResizeLeft');
+const wsResizeRight = $('wsResizeRight');
+const dropzone = $('dropzone');
+const dropTitle = $('dropTitle');
+const dropSubtitle = $('dropSubtitle');
+const readerView = $('readerView');
+const splitResizer = $('splitResizer');
+const sourceLangBadge = $('sourceLangBadge');
+const targetLangBadge = $('targetLangBadge');
+const deck = $('deck');
+const dragOverlay = $('dragOverlay');
+
+const explainCard = $('explainCard');
+const explainHead = $('explainHead');
+const explainWord = $('explainWord');
+const explainPos = $('explainPos');
+const explainYoudaoLink = $('explainYoudaoLink');
+const explainSpeakSelBtn = $('explainSpeakSelBtn');
+const explainCloseBtn = $('explainCloseBtn');
+const explainBody = $('explainBody');
+
+const EXPLAIN_SIZE_KEY = 'lumina_ext_explain_size_v1';
+const SPLIT_RATIO_KEY = 'lumina_ext_split_v1';
+const WS_WIDTH_KEY = 'lumina_ext_ws_width_v1';
+
+let explainSize = { width: 386, height: null };
+try {
+  const savedExp = JSON.parse(localStorage.getItem(EXPLAIN_SIZE_KEY) || 'null');
+  if (savedExp && Number.isFinite(savedExp.width)) {
+    explainSize = {
+      width: Math.max(300, Math.min(720, Math.round(savedExp.width))),
+      height: savedExp.height && Number.isFinite(savedExp.height) ? Math.max(200, Math.min(720, Math.round(savedExp.height))) : null
+    };
+  }
+  const savedSplit = Number(localStorage.getItem(SPLIT_RATIO_KEY));
+  if (Number.isFinite(savedSplit) && savedSplit >= 25 && savedSplit <= 75) {
+    readerView.style.setProperty('--split-left', `${savedSplit}%`);
+  }
+  const savedWsW = Number(localStorage.getItem(WS_WIDTH_KEY));
+  if (Number.isFinite(savedWsW) && savedWsW >= 680 && savedWsW <= 2200) {
+    workspace.style.setProperty('--workspace-max-w', `${Math.round(savedWsW)}px`);
+  }
+} catch {
+  // ignore storage errors
+}
+
+function applyExplainSize() {
+  explainCard.style.width = `${explainSize.width}px`;
+  if (explainSize.height) {
+    explainCard.style.height = `${explainSize.height}px`;
+    explainCard.classList.add('is-sized');
+  } else {
+    explainCard.style.height = '';
+    explainCard.classList.remove('is-sized');
+  }
+}
+
+function showBanner(msg) {
+  if (!msg) {
+    statusBanner.textContent = '';
+    statusBanner.classList.remove('visible');
+    return;
+  }
+  statusBanner.textContent = msg;
+  statusBanner.classList.add('visible');
+}
+
+function sendRuntimeMessage(msg) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(msg, (res) => {
+      if (chrome.runtime.lastError) {
+        resolve({ ok: false, error: chrome.runtime.lastError.message || '扩展通信失败' });
+        return;
+      }
+      resolve(res || { ok: false, error: '未收到后台响应' });
+    });
+  });
+}
+
+function stopAudio() {
+  audioReqSeq += 1;
+  if (activeAudio) {
+    activeAudio.onended = null;
+    activeAudio.onerror = null;
+    activeAudio.pause();
+    activeAudio = null;
+  }
+  if (activeAudioBlobUrl) {
+    URL.revokeObjectURL(activeAudioBlobUrl);
+    activeAudioBlobUrl = null;
+  }
+  activeUtterances = [];
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function speakWithSystemTts(text, lang, meta, reqId) {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    showBanner('当前浏览器不支持系统自带语音朗读。');
+    return;
+  }
+  if (reqId !== undefined && reqId !== audioReqSeq) return;
+  try {
+    window.speechSynthesis.cancel();
+  } catch {
+    // ignore
+  }
+  const voices = window.speechSynthesis.getVoices();
+  const pickVoice = (prefix) =>
+    voices.find(
+      (v) =>
+        v.lang.toLowerCase().startsWith(prefix) &&
+        /natural|enhanced|google|samantha|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i.test(v.name)
+    ) || voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+
+  const fallbackLang = meta?.lang || lang || (/[\u4e00-\u9fff]/.test(text) ? 'zh-CN' : 'en-US');
+  const queue =
+    Array.isArray(meta?.segments) && meta.segments.length > 0
+      ? meta.segments
+      : [{ lang: fallbackLang, text: meta?.normalizedText || text }];
+  const rate = Math.min(1.6, Math.max(0.65, Number(meta?.speakingRate || 1.0)));
+
+  activeUtterances = [];
+  queue.forEach((seg) => {
+    const utter = new SpeechSynthesisUtterance(seg.text);
+    const targetLang = seg.lang && seg.lang.startsWith('zh') ? 'zh-CN' : 'en-US';
+    const prefix = targetLang.startsWith('zh') ? 'zh' : 'en';
+    utter.lang = targetLang;
+    utter.rate = rate;
+    const preferred = pickVoice(prefix);
+    if (preferred) utter.voice = preferred;
+    const release = () => {
+      activeUtterances = activeUtterances.filter((u) => u !== utter);
+    };
+    utter.onend = release;
+    utter.onerror = release;
+    activeUtterances.push(utter);
+    window.speechSynthesis.speak(utter);
+  });
+}
+
+async function speakText(text, lang) {
+  if (!text || !text.trim()) return;
+  stopAudio();
+  const reqId = audioReqSeq;
+  const res = await sendRuntimeMessage({
+    type: 'LUMINA_TTS',
+    payload: { text: text.trim(), lang }
+  });
+  if (reqId !== audioReqSeq) return;
+  if (res?.ok && res.data?.fallbackToSystemTts) {
+    speakWithSystemTts(text.trim(), lang, res.data, reqId);
+    return;
+  }
+  if (!res?.ok || !res.data?.audioContent) {
+    speakWithSystemTts(text.trim(), lang, null, reqId);
+    return;
+  }
+  try {
+    const safeMime = res.data.mimeType === 'audio/mp3' ? 'audio/mpeg' : (res.data.mimeType || 'audio/mpeg');
+    const bin = atob(res.data.audioContent);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: safeMime });
+    if (reqId !== audioReqSeq) return;
+    activeAudioBlobUrl = URL.createObjectURL(blob);
+    activeAudio = new Audio(activeAudioBlobUrl);
+    activeAudio.onended = () => {
+      if (reqId === audioReqSeq) stopAudio();
+    };
+    activeAudio.onerror = () => {
+      if (reqId === audioReqSeq) stopAudio();
+    };
+    await activeAudio.play();
+  } catch {
+    if (reqId !== audioReqSeq) return;
+    stopAudio();
+    speakWithSystemTts(text.trim(), lang, null, audioReqSeq);
+  }
+}
+
+function updateToolbarState() {
+  const isToZh = (settings.targetLang || 'zh-CN').startsWith('zh');
+  swapDirBtn.textContent = isToZh ? '英译中' : '中译英';
+  targetLangBadge.textContent = isToZh ? '简体中文' : 'English';
+  if (providerSelect.value !== settings.provider) {
+    providerSelect.value = settings.provider || 'deepseek';
+  }
+}
+
+function updateProgressUI() {
+  if (!currentDoc || currentDoc.sentenceCount <= 0) {
+    progressFill.style.width = '0%';
+    translateAllBtn.style.display = 'none';
+    return;
+  }
+  let done = 0;
+  for (const p of currentDoc.paragraphs) {
+    for (const s of p.sentences) {
+      if (translations[s.id]) done++;
+    }
+  }
+  const pct = Math.round((done / currentDoc.sentenceCount) * 100);
+  progressFill.style.width = `${pct}%`;
+  translateAllBtn.style.display = 'inline-flex';
+  if (translateAllRunning) {
+    translateAllBtn.textContent = `暂停翻译 (${pct}%)`;
+  } else if (pct >= 100) {
+    translateAllBtn.textContent = '已全部对齐 (100%)';
+  } else {
+    translateAllBtn.textContent = `翻译全文 (${pct}%)`;
+  }
+}
+
+function computeDocCacheKey() {
+  if (!currentDoc) return '';
+  const p = settings.provider || 'deepseek';
+  const m = settings.models?.[p] || '';
+  return `${currentDoc.id}|${p}|${m}|${settings.targetLang || 'zh-CN'}|${settings.style || 'natural'}`;
+}
+
+function scheduleSaveDocCache(key) {
+  if (!key) return;
+  if (cacheSaveTimer) clearTimeout(cacheSaveTimer);
+  const snapshot = { ...translations };
+  cacheSaveTimer = setTimeout(() => {
+    globalThis.LuminaDocParser.saveCachedDocTranslations(key, snapshot);
+  }, 350);
+}
+
+// XSS-safe rendering of a sentence with optional amber phrase spotlight
+function fillSpanWithSpotlight(spanEl, text, phrase) {
+  spanEl.textContent = '';
+  if (!phrase || phrase.length < 2) {
+    spanEl.textContent = `${text} `;
+    return;
+  }
+  const idx = text.toLowerCase().indexOf(phrase.toLowerCase());
+  if (idx === -1) {
+    spanEl.textContent = `${text} `;
+    return;
+  }
+  const before = text.slice(0, idx);
+  const match = text.slice(idx, idx + phrase.length);
+  const after = text.slice(idx + phrase.length);
+  if (before) spanEl.appendChild(document.createTextNode(before));
+  const mark = document.createElement('mark');
+  mark.className = 'lumina-spot';
+  mark.textContent = match;
+  spanEl.appendChild(mark);
+  spanEl.appendChild(document.createTextNode(`${after} `));
+}
+
+function applyHighlightClasses() {
+  const nextActive = new Set(activeSids);
+  for (const sid of prevActiveSids) {
+    if (!nextActive.has(sid)) {
+      const pair = spanIndex.get(sid);
+      pair?.source?.classList.remove('is-active');
+      pair?.target?.classList.remove('is-active');
+    }
+  }
+  for (const sid of nextActive) {
+    const pair = spanIndex.get(sid);
+    pair?.source?.classList.add('is-active');
+    if (pair?.target && pair.target.classList.contains('sent')) {
+      pair.target.classList.add('is-active');
+    }
+  }
+  prevActiveSids = nextActive;
+
+  const nextSpotKey = spotlight ? `${spotlight.targetSide}|${spotlight.sid}|${spotlight.phrase}` : '';
+  if (prevSpotKey !== nextSpotKey) {
+    if (prevSpotKey) {
+      const [oldSide, oldSid] = prevSpotKey.split('|');
+      const oldPair = spanIndex.get(oldSid);
+      const oldEl = oldSide === 'source' ? oldPair?.source : oldPair?.target;
+      const oldText = oldSide === 'source' ? (sentenceMap.get(oldSid)?.text || '') : (translations[oldSid] || '');
+      if (oldEl && oldText) {
+        fillSpanWithSpotlight(oldEl, oldText, '');
+        oldEl.dataset.spotApplied = '';
+      }
+    }
+    if (spotlight) {
+      const pair = spanIndex.get(spotlight.sid);
+      const el = spotlight.targetSide === 'source' ? pair?.source : pair?.target;
+      const text =
+        spotlight.targetSide === 'source'
+          ? (sentenceMap.get(spotlight.sid)?.text || '')
+          : (translations[spotlight.sid] || '');
+      if (el && text) {
+        fillSpanWithSpotlight(el, text, spotlight.phrase);
+        el.dataset.spotApplied = spotlight.phrase;
+      }
+    }
+    prevSpotKey = nextSpotKey;
+  }
+}
+
+function setHoverSid(sid) {
+  if (prevHoveredSid === sid) return;
+  if (prevHoveredSid) {
+    const prevPair = spanIndex.get(prevHoveredSid);
+    prevPair?.source?.classList.remove('is-hovered');
+    prevPair?.target?.classList.remove('is-hovered');
+  }
+  prevHoveredSid = sid || null;
+  if (!prevHoveredSid) return;
+  const pair = spanIndex.get(prevHoveredSid);
+  pair?.source?.classList.add('is-hovered');
+  if (pair?.target && pair.target.classList.contains('sent')) {
+    pair.target.classList.add('is-hovered');
+  }
+}
+
+function updateTranslatedSentenceNode(sid, translatedText) {
+  const el = spanIndex.get(sid)?.target;
+  if (!el) return;
+  el.className = prevActiveSids.has(sid) ? 'sent is-active' : 'sent';
+  if (prevHoveredSid === sid) el.classList.add('is-hovered');
+  const spotPhrase =
+    spotlight && spotlight.targetSide === 'target' && spotlight.sid === sid ? spotlight.phrase : '';
+  fillSpanWithSpotlight(el, translatedText, spotPhrase);
+  el.dataset.spotApplied = spotPhrase;
+}
+
+function renderDocumentDeck() {
+  deck.textContent = '';
+  sentenceMap.clear();
+  paragraphMap.clear();
+  spanIndex.clear();
+  prevActiveSids.clear();
+  prevHoveredSid = null;
+  prevSpotKey = '';
+  if (!currentDoc) return;
+
+  dropzone.style.display = 'none';
+  readerView.classList.add('visible');
+  sourceLangBadge.textContent = currentDoc.detectedLang === 'zh-CN' ? '中文' : 'English';
+  const sizeStr =
+    currentDoc.fileSize < 1024 * 1024
+      ? `${(currentDoc.fileSize / 1024).toFixed(1)} KB`
+      : `${(currentDoc.fileSize / (1024 * 1024)).toFixed(1)} MB`;
+  docMetaChip.textContent = `${currentDoc.fileName} · ${currentDoc.paragraphs.length} 段 · ${currentDoc.sentenceCount} 句 · ${sizeStr}`;
+  document.title = `${currentDoc.fileName} — Lumina 双语对照`;
+
+  const frag = document.createDocumentFragment();
+  let lastPage = null;
+
+  for (const para of currentDoc.paragraphs) {
+    paragraphMap.set(para.id, para);
+    if (currentDoc.format === 'pdf' && para.pageNumber && para.pageNumber !== lastPage) {
+      const divider = document.createElement('div');
+      divider.className = 'page-divider';
+      divider.textContent = `第 ${para.pageNumber} 页 · Page ${para.pageNumber}`;
+      frag.appendChild(divider);
+      lastPage = para.pageNumber;
+    }
+
+    const row = document.createElement('div');
+    row.className = 'para-row';
+    row.dataset.pid = para.id;
+
+    // Left: Source
+    const leftPane = document.createElement('div');
+    leftPane.className = 'pane-source';
+    const leftP = document.createElement('p');
+    leftP.className = para.kind === 'heading' ? 'para-text is-heading' : 'para-text';
+
+    // Right: Target
+    const rightPane = document.createElement('div');
+    rightPane.className = 'pane-target';
+    const rightP = document.createElement('p');
+    rightP.className = para.kind === 'heading' ? 'para-text is-heading' : 'para-text';
+
+    for (const s of para.sentences) {
+      sentenceMap.set(s.id, { text: s.text, paragraphId: para.id });
+
+      const sSpan = document.createElement('span');
+      sSpan.className = 'sent';
+      sSpan.dataset.sid = s.id;
+      sSpan.dataset.side = 'source';
+      sSpan.dataset.spotApplied = '';
+      sSpan.textContent = `${s.text} `;
+      leftP.appendChild(sSpan);
+
+      const tSpan = document.createElement('span');
+      tSpan.dataset.sid = s.id;
+      tSpan.dataset.side = 'target';
+      tSpan.dataset.spotApplied = '';
+      if (translations[s.id]) {
+        tSpan.className = 'sent';
+        tSpan.textContent = `${translations[s.id]} `;
+      } else {
+        tSpan.className = 'sent-skeleton';
+        tSpan.title = '等待对齐翻译…';
+      }
+      rightP.appendChild(tSpan);
+      spanIndex.set(s.id, { source: sSpan, target: tSpan });
+    }
+
+    leftPane.appendChild(leftP);
+    rightPane.appendChild(rightP);
+    row.appendChild(leftPane);
+    row.appendChild(rightPane);
+    frag.appendChild(row);
+  }
+
+  deck.appendChild(frag);
+  updateProgressUI();
+  setupViewportObserver();
+}
+
+async function translateParagraph(para, runCacheKey) {
+  const missing = para.sentences.filter((s) => !translations[s.id]);
+  if (missing.length === 0) return;
+  if (inFlightPids.has(para.id)) return;
+
+  inFlightPids.add(para.id);
+  try {
+    for (let i = 0; i < missing.length; i += 12) {
+      if (runCacheKey !== currentDocCacheKey) return;
+      const chunk = missing.slice(i, i + 12);
+      const res = await sendRuntimeMessage({
+        type: 'LUMINA_TRANSLATE_BATCH',
+        payload: {
+          items: chunk.map((s) => ({ id: s.id, text: s.text })),
+          provider: settings.provider,
+          targetLang: settings.targetLang,
+          style: settings.style
+        }
+      });
+      if (runCacheKey !== currentDocCacheKey) return;
+      if (!res?.ok) {
+        showBanner(res?.error || '段落翻译失败，请检查模型 API Key 配置。');
+        return;
+      }
+      const incoming = res.data?.results || {};
+      for (const [sid, tText] of Object.entries(incoming)) {
+        translations[sid] = tText;
+        updateTranslatedSentenceNode(sid, tText);
+      }
+      scheduleSaveDocCache(runCacheKey);
+      updateProgressUI();
+    }
+  } finally {
+    inFlightPids.delete(para.id);
+  }
+}
+
+function setupViewportObserver() {
+  if (intersectionObserver) intersectionObserver.disconnect();
+  if (!currentDoc) return;
+  const runKey = currentDocCacheKey;
+  intersectionObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const pid = entry.target.dataset.pid;
+        const para = paragraphMap.get(pid);
+        if (para && para.sentences.some((s) => !translations[s.id])) {
+          void translateParagraph(para, runKey);
+        }
+      }
+    },
+    { rootMargin: '280px 0px' }
+  );
+  const rows = deck.querySelectorAll('.para-row[data-pid]');
+  for (const r of rows) intersectionObserver.observe(r);
+}
+
+async function activateDocumentTranslation() {
+  if (!currentDoc) return;
+  showBanner('');
+  translateAllRunning = false;
+  inFlightPids.clear();
+  currentDocCacheKey = computeDocCacheKey();
+  const runKey = currentDocCacheKey;
+
+  translations = await globalThis.LuminaDocParser.loadCachedDocTranslations(runKey);
+  renderDocumentDeck();
+
+  // Immediately kick off top 3 paragraphs for instant first-screen experience
+  const initial = currentDoc.paragraphs.slice(0, 3);
+  for (const p of initial) {
+    if (p.sentences.some((s) => !translations[s.id])) {
+      void translateParagraph(p, runKey);
+    }
+  }
+}
+
+async function loadDocumentFromBuffer(buffer, fileName, mimeType) {
+  showBanner('');
+  explainCard.classList.remove('visible');
+  activeSids = [];
+  spotlight = null;
+  dropTitle.textContent = `正在解析 ${fileName}…`;
+  dropSubtitle.textContent = '纯本地离线解析中，请稍候…';
+  try {
+    currentDoc = await globalThis.LuminaDocParser.parseBuffer(buffer, fileName, mimeType, (page, total) => {
+      dropTitle.textContent = `正在解析 PDF 第 ${page} / ${total} 页…`;
+    });
+    const suggestedTarget = currentDoc.detectedLang === 'zh-CN' ? 'en-US' : 'zh-CN';
+    if (settings.targetLang !== suggestedTarget) {
+      settings.targetLang = suggestedTarget;
+      updateToolbarState();
+    }
+    await activateDocumentTranslation();
+  } catch (err) {
+    dropTitle.textContent = '将 PDF、Word (.docx) 或 TXT 文件拖拽到页面任意位置';
+    dropSubtitle.textContent = '支持 .pdf · .docx · .txt · .md 纯本地解析。';
+    showBanner(err?.message || '文档解析失败，请确认文件格式正确。');
+  }
+}
+
+async function handleFileObject(file) {
+  if (!file) return;
+  const buf = await file.arrayBuffer();
+  await loadDocumentFromBuffer(buf, file.name, file.type);
+}
+
+// ---------------------------------------------------------------------------
+// Contextual Deep Explain Popover (Right & Left Selection)
+// ---------------------------------------------------------------------------
+function renderExplainCardBody(data, side) {
+  explainBody.textContent = '';
+
+  if (data.alignedSpan) {
+    const box = document.createElement('div');
+    box.className = 'aligned-box';
+    const left = document.createElement('div');
+    const lbl = document.createElement('span');
+    lbl.className = 'aligned-label';
+    lbl.textContent = side === 'target' ? '对应原文表达（左侧已高亮）' : '对应译文表达（右侧已高亮）';
+    const row = document.createElement('div');
+    const val = document.createElement('span');
+    val.className = 'aligned-val';
+    val.textContent = data.alignedSpan;
+    row.appendChild(val);
+    if (data.phonetic) {
+      const ipa = document.createElement('span');
+      ipa.className = 'aligned-ipa';
+      ipa.textContent = data.phonetic;
+      row.appendChild(ipa);
+    }
+    left.appendChild(lbl);
+    left.appendChild(row);
+
+    const spk = document.createElement('button');
+    spk.type = 'button';
+    spk.className = 'glass-btn';
+    spk.style.padding = '5px 9px';
+    spk.textContent = '朗读';
+    spk.addEventListener('click', () => {
+      void speakText(data.speakText || data.alignedSpan, data.speakLang || 'en-US');
+    });
+
+    box.appendChild(left);
+    box.appendChild(spk);
+    explainBody.appendChild(box);
+  }
+
+  if (data.contextualMeaning) {
+    const sec = document.createElement('div');
+    const t = document.createElement('div');
+    t.className = 'sec-title';
+    t.textContent = '语境深度释义';
+    const p = document.createElement('div');
+    p.textContent = data.contextualMeaning;
+    sec.appendChild(t);
+    sec.appendChild(p);
+    explainBody.appendChild(sec);
+  }
+
+  if (data.nuance) {
+    const sec = document.createElement('div');
+    const t = document.createElement('div');
+    t.className = 'sec-title';
+    t.textContent = '辨析与地道搭配';
+    const p = document.createElement('div');
+    p.style.color = 'var(--muted)';
+    p.textContent = data.nuance;
+    sec.appendChild(t);
+    sec.appendChild(p);
+    explainBody.appendChild(sec);
+  }
+
+  if (Array.isArray(data.examples) && data.examples.length > 0) {
+    const sec = document.createElement('div');
+    const t = document.createElement('div');
+    t.className = 'sec-title';
+    t.textContent = '语境例句';
+    sec.appendChild(t);
+
+    for (const ex of data.examples) {
+      const item = document.createElement('div');
+      item.className = 'ex-item';
+      item.style.marginTop = '6px';
+      const txtWrap = document.createElement('div');
+      if (ex.en) {
+        const enDiv = document.createElement('div');
+        enDiv.textContent = ex.en;
+        txtWrap.appendChild(enDiv);
+      }
+      if (ex.zh) {
+        const zhDiv = document.createElement('div');
+        zhDiv.className = 'ex-zh';
+        zhDiv.textContent = ex.zh;
+        txtWrap.appendChild(zhDiv);
+      }
+      item.appendChild(txtWrap);
+
+      if (ex.en) {
+        const exSpk = document.createElement('button');
+        exSpk.type = 'button';
+        exSpk.className = 'mini-btn';
+        exSpk.title = '朗读例句';
+        exSpk.textContent = '🔊';
+        exSpk.addEventListener('click', () => void speakText(ex.en, 'en-US'));
+        item.appendChild(exSpk);
+      }
+      sec.appendChild(item);
+    }
+    explainBody.appendChild(sec);
+  }
+}
+
+async function openExplainPopover(params) {
+  const seq = ++explainSeq;
+  currentExplainSelection = { text: params.selectedText, side: params.side };
+
+  applyExplainSize();
+  const cardW = Math.min(explainSize.width || 386, window.innerWidth - 24);
+  const cardH = explainSize.height || 360;
+  const x = Math.max(12, Math.min(window.innerWidth - cardW - 12, params.x - cardW / 2));
+  const y = Math.max(66, Math.min(window.innerHeight - Math.min(cardH, window.innerHeight - 80), params.y + 12));
+  explainCard.style.left = `${x}px`;
+  explainCard.style.top = `${y}px`;
+  explainCard.classList.add('visible');
+
+  explainWord.textContent = params.selectedText;
+  explainPos.style.display = 'none';
+  explainYoudaoLink.href = `https://dict.youdao.com/w/${encodeURIComponent(params.selectedText)}/`;
+  explainBody.textContent = '正在结合双语上下文生成深度释义并定位对应表达…';
+
+  const res = await sendRuntimeMessage({
+    type: 'LUMINA_EXPLAIN',
+    payload: {
+      selectedText: params.selectedText,
+      side: params.side,
+      sentenceText: params.sentenceText,
+      pairedSentenceText: params.pairedSentenceText,
+      provider: settings.provider
+    }
+  });
+
+  if (seq !== explainSeq) return;
+  if (!res?.ok || !res.data) {
+    explainBody.textContent = res?.error || '深度解析失败，请检查大模型 API Key 设置。';
+    return;
+  }
+
+  const data = res.data;
+  explainWord.textContent = data.word || params.selectedText;
+  if (data.partOfSpeech) {
+    explainPos.textContent = data.partOfSpeech;
+    explainPos.style.display = 'inline-block';
+  }
+  explainYoudaoLink.href = `https://dict.youdao.com/w/${encodeURIComponent(data.alignedSpan || params.selectedText)}/`;
+  renderExplainCardBody(data, params.side);
+
+  if (data.alignedSpan && params.sentenceId) {
+    spotlight = {
+      targetSide: params.side === 'target' ? 'source' : 'target',
+      sid: params.sentenceId,
+      phrase: data.alignedSpan
+    };
+    applyHighlightClasses();
+  }
+}
+
+// Deck event delegation: hover, click, and selection bidirectional highlighting
+deck.addEventListener('mouseover', (e) => {
+  const span = e.target.closest?.('span.sent[data-sid]');
+  if (span) setHoverSid(span.dataset.sid);
+});
+
+deck.addEventListener('mouseout', (e) => {
+  if (!deck.contains(e.relatedTarget)) setHoverSid(null);
+});
+
+deck.addEventListener('click', (e) => {
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed) return;
+  const span = e.target.closest?.('span.sent[data-sid]');
+  if (!span) return;
+  const sid = span.dataset.sid;
+  const side = span.dataset.side;
+  activeSids = [sid];
+  spotlight = null;
+  applyHighlightClasses();
+
+  const opp = side === 'source' ? spanIndex.get(sid)?.target : spanIndex.get(sid)?.source;
+  opp?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+});
+
+deck.addEventListener('mouseup', () => {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+  const selectedText = sel.toString().trim();
+  if (!selectedText || selectedText.length > 360) return;
+
+  const range = sel.getRangeAt(0);
+  const common = range.commonAncestorContainer;
+  if (!deck.contains(common)) return;
+
+  const ids = [];
+  let detectedSide = null;
+  const commonEl = common.nodeType === Node.ELEMENT_NODE ? common : common.parentElement;
+  const directSpan = commonEl?.closest?.('span.sent[data-sid]');
+  if (directSpan && deck.contains(directSpan)) {
+    ids.push(directSpan.dataset.sid);
+    detectedSide = directSpan.dataset.side;
+  } else {
+    const scopeRoot = commonEl?.closest?.('.para-row') || deck;
+    const spans = scopeRoot.querySelectorAll('span.sent[data-sid]');
+    for (const sp of spans) {
+      if (range.intersectsNode(sp)) {
+        const sid = sp.dataset.sid;
+        const side = sp.dataset.side;
+        if (sid && !ids.includes(sid)) {
+          if (!detectedSide && side) detectedSide = side;
+          if (!side || side === detectedSide) ids.push(sid);
+        }
+      }
+    }
+  }
+  if (ids.length === 0 || !detectedSide) return;
+
+  activeSids = ids;
+  applyHighlightClasses();
+
+  const primarySid = ids[0];
+  const opp = detectedSide === 'source' ? spanIndex.get(primarySid)?.target : spanIndex.get(primarySid)?.source;
+  opp?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+  const rect = range.getBoundingClientRect();
+  const srcSentence = sentenceMap.get(primarySid)?.text || '';
+  const tgtSentence = translations[primarySid] || '';
+
+  if (detectedSide === 'target' || selectedText.length <= 60) {
+    void openExplainPopover({
+      selectedText,
+      side: detectedSide,
+      sentenceId: primarySid,
+      sentenceText: detectedSide === 'target' ? tgtSentence : srcSentence,
+      pairedSentenceText: detectedSide === 'target' ? srcSentence : tgtSentence,
+      x: rect.left + rect.width / 2,
+      y: rect.bottom
+    });
+  }
+});
+
+// Controls
+openFileBtn.addEventListener('click', () => fileInput.click());
+dropzone.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', (e) => {
+  const f = e.target.files?.[0];
+  if (f) void handleFileObject(f);
+  e.target.value = '';
+});
+
+swapDirBtn.addEventListener('click', () => {
+  const isToZh = (settings.targetLang || 'zh-CN').startsWith('zh');
+  settings.targetLang = isToZh ? 'en-US' : 'zh-CN';
+  updateToolbarState();
+  void sendRuntimeMessage({ type: 'LUMINA_UPDATE_PREF', payload: { targetLang: settings.targetLang } });
+  if (currentDoc) void activateDocumentTranslation();
+});
+
+providerSelect.addEventListener('change', () => {
+  settings.provider = providerSelect.value;
+  void sendRuntimeMessage({ type: 'LUMINA_UPDATE_PREF', payload: { provider: settings.provider } });
+  if (currentDoc) void activateDocumentTranslation();
+});
+
+translateAllBtn.addEventListener('click', async () => {
+  if (!currentDoc) return;
+  if (translateAllRunning) {
+    translateAllRunning = false;
+    updateProgressUI();
+    return;
+  }
+  translateAllRunning = true;
+  updateProgressUI();
+  const runKey = currentDocCacheKey;
+  const queue = currentDoc.paragraphs.filter((p) => p.sentences.some((s) => !translations[s.id]));
+  let cursor = 0;
+  const workers = Array.from({ length: 3 }, async () => {
+    while (translateAllRunning && cursor < queue.length && runKey === currentDocCacheKey) {
+      const p = queue[cursor++];
+      await translateParagraph(p, runKey);
+    }
+  });
+  await Promise.all(workers);
+  translateAllRunning = false;
+  updateProgressUI();
+});
+
+openOptionsBtn.addEventListener('click', () => chrome.runtime.openOptionsPage());
+
+// Pop-out / Dock toggle: detach current tab into a freely movable & resizable native OS popup window
+async function syncPopoutButtonState() {
+  if (!popoutWinBtn || !chrome.windows?.getCurrent) return;
+  try {
+    const win = await chrome.windows.getCurrent();
+    const isPopup = win?.type === 'popup';
+    popoutWinBtn.textContent = isPopup ? '还原标签页' : '独立浮窗';
+    popoutWinBtn.title = isPopup
+      ? '将对照窗口还原到主浏览器标签栏'
+      : '分离为可自由移动和调整大小的独立浮窗';
+  } catch {
+    // ignore
+  }
+}
+
+popoutWinBtn?.addEventListener('click', async () => {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const curWin = await chrome.windows.getCurrent();
+    if (!tab?.id) return;
+
+    if (curWin?.type === 'popup') {
+      const normalWins = await chrome.windows.getAll({ windowTypes: ['normal'] });
+      if (normalWins.length > 0 && normalWins[0].id != null) {
+        await chrome.tabs.move(tab.id, { windowId: normalWins[0].id, index: -1 });
+        await chrome.tabs.update(tab.id, { active: true });
+        await chrome.windows.update(normalWins[0].id, { focused: true });
+      } else {
+        await chrome.windows.create({ tabId: tab.id, type: 'normal', focused: true });
+      }
+    } else {
+      const w = Math.min(1160, Math.max(760, Math.round(window.screen.availWidth * 0.72)));
+      const h = Math.min(820, Math.max(580, Math.round(window.screen.availHeight * 0.78)));
+      await chrome.windows.create({
+        tabId: tab.id,
+        type: 'popup',
+        width: w,
+        height: h,
+        focused: true
+      });
+    }
+    void syncPopoutButtonState();
+  } catch {
+    showBanner('切换独立窗口失败，请直接拖出标签页即可自由调整窗口位置与大小。');
+  }
+});
+
+// Center column split ratio resizer (zero-jank CSS variable update)
+splitResizer?.addEventListener('dblclick', () => {
+  readerView.style.setProperty('--split-left', '50%');
+  try {
+    localStorage.setItem(SPLIT_RATIO_KEY, '50');
+  } catch {
+    // ignore
+  }
+});
+
+splitResizer?.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  activePointerCleanup?.();
+  const rect = readerView.getBoundingClientRect();
+  let pct = 50;
+  let rafId = null;
+  splitResizer.classList.add('dragging');
+
+  const flush = () => {
+    rafId = null;
+    readerView.style.setProperty('--split-left', `${pct.toFixed(2)}%`);
+  };
+  const onMove = (ev) => {
+    const raw = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+    pct = Math.max(25, Math.min(75, raw));
+    if (rafId === null) rafId = requestAnimationFrame(flush);
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    window.removeEventListener('blur', onUp);
+    splitResizer.classList.remove('dragging');
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    activePointerCleanup = null;
+    try {
+      localStorage.setItem(SPLIT_RATIO_KEY, String(Math.round(pct * 10) / 10));
+    } catch {
+      // ignore
+    }
+  };
+  activePointerCleanup = onUp;
+  window.addEventListener('pointermove', onMove, { passive: true });
+  window.addEventListener('pointerup', onUp, { passive: true });
+  window.addEventListener('pointercancel', onUp, { passive: true });
+  window.addEventListener('blur', onUp, { passive: true });
+});
+
+// Workspace left/right edge width resizing (for full-tab mode)
+[wsResizeLeft, wsResizeRight].forEach((edge, idx) => {
+  if (!edge) return;
+  const isLeft = idx === 0;
+  edge.addEventListener('dblclick', () => {
+    workspace.style.setProperty('--workspace-max-w', '1360px');
+    try {
+      localStorage.removeItem(WS_WIDTH_KEY);
+    } catch {
+      // ignore
+    }
+  });
+  edge.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    activePointerCleanup?.();
+    const startX = e.clientX;
+    const startW = workspace.getBoundingClientRect().width;
+    let nextW = Math.round(startW);
+    let rafId = null;
+
+    const flush = () => {
+      rafId = null;
+      workspace.style.setProperty('--workspace-max-w', `${nextW}px`);
+    };
+    const onMove = (ev) => {
+      const dx = (ev.clientX - startX) * (isLeft ? -2 : 2);
+      nextW = Math.max(680, Math.min(window.innerWidth - 16, Math.round(startW + dx)));
+      if (rafId === null) rafId = requestAnimationFrame(flush);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('blur', onUp);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      activePointerCleanup = null;
+      try {
+        localStorage.setItem(WS_WIDTH_KEY, String(nextW));
+      } catch {
+        // ignore
+      }
+    };
+    activePointerCleanup = onUp;
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerup', onUp, { passive: true });
+    window.addEventListener('pointercancel', onUp, { passive: true });
+    window.addEventListener('blur', onUp, { passive: true });
+  });
+});
+
+// Deep-Explain floating card drag (header)
+explainHead?.addEventListener('pointerdown', (e) => {
+  if (e.target.closest('button, a')) return;
+  e.preventDefault();
+  activePointerCleanup?.();
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const rect = explainCard.getBoundingClientRect();
+  const origLeft = rect.left;
+  const origTop = rect.top;
+  const cardW = rect.width || explainSize.width;
+  const cardH = rect.height || 260;
+  let nextLeft = origLeft;
+  let nextTop = origTop;
+  let rafId = null;
+
+  const flush = () => {
+    rafId = null;
+    explainCard.style.left = `${nextLeft}px`;
+    explainCard.style.top = `${nextTop}px`;
+  };
+  const onMove = (ev) => {
+    nextLeft = Math.max(12, Math.min(window.innerWidth - Math.min(cardW, window.innerWidth - 24) - 12, origLeft + (ev.clientX - startX)));
+    nextTop = Math.max(12, Math.min(window.innerHeight - Math.min(cardH, window.innerHeight - 24) - 12, origTop + (ev.clientY - startY)));
+    if (rafId === null) rafId = requestAnimationFrame(flush);
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    window.removeEventListener('blur', onUp);
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    activePointerCleanup = null;
+  };
+  activePointerCleanup = onUp;
+  window.addEventListener('pointermove', onMove, { passive: true });
+  window.addEventListener('pointerup', onUp, { passive: true });
+  window.addEventListener('pointercancel', onUp, { passive: true });
+  window.addEventListener('blur', onUp, { passive: true });
+});
+
+// Deep-Explain floating card edge & corner resize
+explainCard.querySelectorAll('[data-dir]').forEach((handle) => {
+  const dir = handle.dataset.dir || '';
+  if (dir === 'se') {
+    handle.addEventListener('dblclick', (e) => {
+      e.stopPropagation();
+      explainSize = { width: 386, height: null };
+      applyExplainSize();
+      try {
+        localStorage.setItem(EXPLAIN_SIZE_KEY, JSON.stringify(explainSize));
+      } catch {
+        // ignore
+      }
+    });
+  }
+  handle.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    activePointerCleanup?.();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const rect = explainCard.getBoundingClientRect();
+    const startW = rect.width || explainSize.width;
+    const startH = rect.height || explainSize.height || 300;
+    const origLeft = rect.left;
+    const maxW = Math.min(720, window.innerWidth - 24);
+    const maxH = Math.min(720, window.innerHeight - 24);
+
+    let nextW = Math.round(startW);
+    let nextH = dir.includes('s') ? Math.round(startH) : explainSize.height;
+    let nextLeft = origLeft;
+    let rafId = null;
+
+    const flush = () => {
+      rafId = null;
+      explainCard.style.width = `${nextW}px`;
+      if (nextH !== null) {
+        explainCard.style.height = `${nextH}px`;
+        explainCard.classList.add('is-sized');
+      }
+      if (dir.includes('w')) explainCard.style.left = `${nextLeft}px`;
+    };
+    const onMove = (ev) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (dir.includes('e')) {
+        const maxEastW = Math.min(maxW, Math.round(window.innerWidth - origLeft - 12));
+        nextW = Math.max(300, Math.min(maxEastW, Math.round(startW + dx)));
+      }
+      if (dir.includes('w')) {
+        const rightEdge = origLeft + startW;
+        const maxWestW = Math.min(maxW, Math.round(rightEdge - 12));
+        const clampedW = Math.max(300, Math.min(maxWestW, Math.round(startW - dx)));
+        nextLeft = Math.round(rightEdge - clampedW);
+        nextW = clampedW;
+      }
+      if (dir.includes('s')) nextH = Math.max(200, Math.min(maxH, Math.round(startH + dy)));
+      if (rafId === null) rafId = requestAnimationFrame(flush);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('blur', onUp);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      activePointerCleanup = null;
+      explainSize = { width: nextW, height: nextH };
+      try {
+        localStorage.setItem(EXPLAIN_SIZE_KEY, JSON.stringify(explainSize));
+      } catch {
+        // ignore
+      }
+    };
+    activePointerCleanup = onUp;
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerup', onUp, { passive: true });
+    window.addEventListener('pointercancel', onUp, { passive: true });
+    window.addEventListener('blur', onUp, { passive: true });
+  });
+});
+
+explainCloseBtn.addEventListener('click', () => {
+  explainCard.classList.remove('visible');
+  stopAudio();
+});
+
+explainSpeakSelBtn.addEventListener('click', () => {
+  const lang = currentExplainSelection.side === 'target' ? settings.targetLang : (currentDoc?.detectedLang || 'en-US');
+  void speakText(currentExplainSelection.text, lang);
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    explainCard.classList.remove('visible');
+    stopAudio();
+  }
+});
+
+// Full-window drag & drop support
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  dragDepth++;
+  dragOverlay.classList.add('visible');
+});
+window.addEventListener('dragover', (e) => {
+  e.preventDefault();
+});
+window.addEventListener('dragleave', (e) => {
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dragOverlay.classList.remove('visible');
+});
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  dragOverlay.classList.remove('visible');
+  const file = e.dataTransfer?.files?.[0];
+  if (file) void handleFileObject(file);
+});
+
+// Boot: load user settings & check for pending file handoff or ?sourceUrl=
+async function boot() {
+  const stored = await chrome.storage.local.get('luminaSettings');
+  if (stored?.luminaSettings) {
+    settings = {
+      ...settings,
+      ...stored.luminaSettings,
+      models: { ...settings.models, ...(stored.luminaSettings.models || {}) }
+    };
+  }
+  updateToolbarState();
+  void syncPopoutButtonState();
+
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('pending') === '1') {
+    const pending = await globalThis.LuminaDocParser.takePendingFile();
+    if (pending?.buffer) {
+      await loadDocumentFromBuffer(pending.buffer, pending.name || 'document.txt', pending.type || '');
+      return;
+    }
+  }
+
+  const sourceUrl = params.get('sourceUrl');
+  if (sourceUrl) {
+    try {
+      dropTitle.textContent = '正在读取页面文档…';
+      const resp = await fetch(sourceUrl);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const buf = await resp.arrayBuffer();
+      const ct = resp.headers.get('content-type') || '';
+      const urlName = decodeURIComponent(sourceUrl.split('?')[0].split('/').pop() || 'document.pdf');
+      await loadDocumentFromBuffer(buf, urlName, ct);
+    } catch (err) {
+      dropTitle.textContent = '无法自动读取该本地文件，请直接把文件拖到本页面即可打开';
+      dropSubtitle.textContent = '如需一键读取 Chrome 打开的本地 file:// 文件，可在 chrome://extensions 中为 Lumina 开启「允许访问文件网址」。';
+      showBanner(`读取源文档失败：${err?.message || '权限不足'}`);
+    }
+  }
+}
+
+void boot();

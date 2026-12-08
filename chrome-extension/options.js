@@ -1,0 +1,625 @@
+const $ = (id) => document.getElementById(id);
+const statusEl = $('status');
+const rateInput = $('speakingRate');
+const rateVal = $('rateVal');
+const ttsTestStatusEl = $('ttsTestStatus');
+
+let currentTtsAudio = null;
+let currentTtsBlobUrl = null;
+let activeTtsLang = null;
+let testUtterances = [];
+let ttsTestSeq = 0;
+try {
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    window.speechSynthesis.getVoices();
+  }
+} catch {
+  // ignore
+}
+
+function mergeSettings(raw = {}) {
+  const base = globalThis.LUMINA_DEFAULTS;
+  return {
+    ...base,
+    ...raw,
+    models: { ...base.models, ...(raw.models || {}) },
+    endpoints: { ...base.endpoints, ...(raw.endpoints || {}) },
+    apiKeys: { ...base.apiKeys, ...(raw.apiKeys || {}) },
+    tts: { ...base.tts, ...(raw.tts || {}) }
+  };
+}
+
+function syncPresetDropdown(selectId, inputId) {
+  const select = $(selectId);
+  const input = $(inputId);
+  if (!select || !input) return;
+  const val = input.value.trim();
+  const hasOption = Array.from(select.options).some((opt) => opt.value === val && val !== '__custom__');
+  select.value = hasOption ? val : '__custom__';
+}
+
+function bindPresetAndManual(selectId, inputId) {
+  const select = $(selectId);
+  const input = $(inputId);
+  if (!select || !input) return;
+
+  select.addEventListener('change', () => {
+    if (select.value !== '__custom__') {
+      input.value = select.value;
+    } else {
+      input.focus();
+    }
+  });
+
+  input.addEventListener('input', () => {
+    syncPresetDropdown(selectId, inputId);
+  });
+}
+
+function updateTtsEngineUI() {
+  const isGeminiTts = $('ttsEngine').value === 'gemini-tts';
+  $('gcpTtsFields').style.display = isGeminiTts ? 'none' : 'flex';
+  $('geminiTtsFields').style.display = isGeminiTts ? 'flex' : 'none';
+  const hint = $('ttsEngineHint');
+  if (hint) {
+    hint.textContent = isGeminiTts
+      ? 'Gemini-TTS 原生端到端双语合成：单次请求直出纯中、纯英及中英混读音频；留空专用密钥时自动复用上方 Gemini API Key，自动兼容 Gemini 3.8 WAV 与 Gemini 2.5 PCM 音频流。'
+      : '低延迟混读策略：纯中/纯英及句内单个英文词（如 API / Chrome / DeepSeek）走单次极速 MP3 通道；包含连续英文短语的中英混排文本自动并行合成同声线 Chirp 3: HD 音频并在本地毫秒级无缝拼接，零切换割裂感。';
+  }
+}
+
+function updateTtsAuthUI() {
+  const mode = $('ttsAuthMode').value;
+  const isSa = mode === 'service_account';
+  $('saJsonField').style.display = isSa ? 'flex' : 'none';
+  $('saImportWrap').style.display = isSa ? 'flex' : 'none';
+  $('apiKeyField').style.display = isSa ? 'none' : 'flex';
+}
+
+function updateSaHint(rawJson) {
+  const hint = $('saParsedHint');
+  const trimmed = (rawJson || '').trim();
+  if (!trimmed) {
+    hint.textContent = '仅保存在本机 chrome.storage.local 中，通过浏览器原生 Web Crypto 本地签名换取 Google OAuth2 Token，不会上传至任何第三方服务器。';
+    return;
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed.type === 'service_account' && parsed.client_email && parsed.private_key) {
+      hint.textContent = `已识别服务账号：${parsed.client_email}（项目 ${parsed.project_id || '未命名'}）`;
+    } else {
+      hint.textContent = 'JSON 格式有效，但缺少 service_account 所需的 client_email 或 private_key 字段。';
+    }
+  } catch {
+    hint.textContent = 'JSON 解析失败，请检查是否完整粘贴了 Google Cloud 密钥文件内容。';
+  }
+}
+
+async function ensureHostPermission(urlStr) {
+  try {
+    const parsed = new URL(String(urlStr || '').trim());
+    if (parsed.protocol !== 'https:') return;
+    const originPattern = `${parsed.origin}/*`;
+    if (chrome.permissions?.contains && chrome.permissions?.request) {
+      const granted = await chrome.permissions.contains({ origins: [originPattern] });
+      if (!granted) {
+        await chrome.permissions.request({ origins: [originPattern] });
+      }
+    }
+  } catch {
+    // Let URL validation in background report exact error
+  }
+}
+
+function hydrateForm(s) {
+  $('provider').value = s.provider;
+  $('targetLang').value = s.targetLang;
+  $('style').value = s.style;
+  $('triggerMode').value = s.triggerMode;
+  $('theme').value = s.theme;
+
+  $('geminiKey').value = s.apiKeys.gemini || '';
+  $('geminiModel').value = s.models.gemini || 'gemini-3.1-flash-lite';
+  $('geminiEndpoint').value = s.endpoints.gemini || 'https://generativelanguage.googleapis.com/v1beta';
+  syncPresetDropdown('geminiModelPreset', 'geminiModel');
+
+  $('deepseekKey').value = s.apiKeys.deepseek || '';
+  $('deepseekModel').value = s.models.deepseek || 'deepseek-flash';
+  $('deepseekEndpoint').value = s.endpoints.deepseek || 'https://api.deepseek.com';
+  $('deepseekThinking').value = s.deepseekThinking || 'disabled';
+  syncPresetDropdown('deepseekModelPreset', 'deepseekModel');
+
+  $('qwenKey').value = s.apiKeys.qwen || '';
+  $('qwenModel').value = s.models.qwen || 'qwen3.8-flash';
+  $('qwenEndpoint').value = s.endpoints.qwen || 'https://maas.qianwenaiapi.com/compatible-mode/v1';
+  $('qwenThinking').value = s.qwenThinking || 'disabled';
+  syncPresetDropdown('qwenModelPreset', 'qwenModel');
+
+  $('youdaoAppKey').value = s.apiKeys.youdaoAppKey || '';
+  $('youdaoAppSecret').value = s.apiKeys.youdaoAppSecret || '';
+  $('youdaoModel').value = s.models.youdao || 'general';
+  $('youdaoEndpoint').value = s.endpoints.youdao || 'https://openapi.youdao.com/api';
+  syncPresetDropdown('youdaoDomainPreset', 'youdaoModel');
+
+  $('ttsEngine').value = s.tts.engine === 'gemini-tts' ? 'gemini-tts' : 'google-cloud-tts';
+  $('ttsAuthMode').value = s.tts.authMode || 'service_account';
+  $('googleTtsKey').value = s.apiKeys.googleTts || '';
+  $('googleTtsSaJson').value = s.apiKeys.googleTtsServiceAccount || '';
+  $('geminiTtsModel').value = s.tts.geminiTtsModel || 'gemini-3.8-flash-lite-tts';
+  $('geminiTtsEndpoint').value = s.endpoints.geminiTts || 'https://generativelanguage.googleapis.com/v1beta';
+  $('geminiTtsKey').value = s.apiKeys.geminiTts || '';
+  $('ttsStylePrompt').value = s.tts.ttsStylePrompt || '';
+  syncPresetDropdown('geminiTtsModelPreset', 'geminiTtsModel');
+  updateTtsEngineUI();
+  updateTtsAuthUI();
+  updateSaHint(s.apiKeys.googleTtsServiceAccount || '');
+
+  const validPersonas = new Set(['Kore', 'Aoede', 'Leda', 'Zephyr', 'Charon', 'Fenrir', 'Puck', 'Orus']);
+  const rawVoice = String(s.tts.voicePersona || s.tts.voiceZh || s.tts.voiceEn || 'Kore').trim();
+  const matchedPersona = validPersonas.has(rawVoice)
+    ? rawVoice
+    : (/Chirp3-HD-([A-Za-z]+)$/.exec(rawVoice)?.[1] || 'Kore');
+  $('voicePersona').value = validPersonas.has(matchedPersona) ? matchedPersona : 'Kore';
+  rateInput.value = String(s.tts.speakingRate || 1.0);
+  rateVal.textContent = Number(rateInput.value).toFixed(2);
+}
+
+function collectForm() {
+  return {
+    provider: $('provider').value,
+    targetLang: $('targetLang').value,
+    style: $('style').value,
+    triggerMode: $('triggerMode').value,
+    theme: $('theme').value,
+    deepseekThinking: $('deepseekThinking').value || 'disabled',
+    qwenThinking: $('qwenThinking').value || 'disabled',
+    endpoints: {
+      gemini: $('geminiEndpoint').value.trim() || 'https://generativelanguage.googleapis.com/v1beta',
+      deepseek: $('deepseekEndpoint').value.trim() || 'https://api.deepseek.com',
+      qwen: $('qwenEndpoint').value.trim() || 'https://maas.qianwenaiapi.com/compatible-mode/v1',
+      youdao: $('youdaoEndpoint').value.trim() || 'https://openapi.youdao.com/api',
+      geminiTts: $('geminiTtsEndpoint').value.trim() || 'https://generativelanguage.googleapis.com/v1beta'
+    },
+    models: {
+      gemini: $('geminiModel').value.trim() || 'gemini-3.1-flash-lite',
+      deepseek: $('deepseekModel').value.trim() || 'deepseek-flash',
+      qwen: $('qwenModel').value.trim() || 'qwen3.8-flash',
+      youdao: $('youdaoModel').value.trim() || 'general'
+    },
+    apiKeys: {
+      gemini: $('geminiKey').value.trim(),
+      deepseek: $('deepseekKey').value.trim(),
+      qwen: $('qwenKey').value.trim(),
+      youdaoAppKey: $('youdaoAppKey').value.trim(),
+      youdaoAppSecret: $('youdaoAppSecret').value.trim(),
+      googleTts: $('googleTtsKey').value.trim(),
+      googleTtsServiceAccount: $('googleTtsSaJson').value.trim(),
+      geminiTts: $('geminiTtsKey').value.trim()
+    },
+    tts: {
+      enabled: true,
+      engine: $('ttsEngine').value === 'gemini-tts' ? 'gemini-tts' : 'google-cloud-tts',
+      authMode: $('ttsAuthMode').value,
+      geminiTtsModel: $('geminiTtsModel').value.trim() || 'gemini-3.8-flash-lite-tts',
+      ttsStylePrompt: $('ttsStylePrompt').value.trim(),
+      voicePersona: $('voicePersona').value || 'Kore',
+      speakingRate: Number(rateInput.value),
+      pitch: 0
+    }
+  };
+}
+
+// Bind preset dropdowns <-> manual inputs
+bindPresetAndManual('geminiModelPreset', 'geminiModel');
+bindPresetAndManual('deepseekModelPreset', 'deepseekModel');
+bindPresetAndManual('qwenModelPreset', 'qwenModel');
+bindPresetAndManual('youdaoDomainPreset', 'youdaoModel');
+bindPresetAndManual('geminiTtsModelPreset', 'geminiTtsModel');
+
+// Quick URL fill buttons
+document.querySelectorAll('[data-fill-url]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const targetId = btn.getAttribute('data-fill-url');
+    const url = btn.getAttribute('data-url');
+    if (targetId && url && $(targetId)) {
+      $(targetId).value = url;
+    }
+  });
+});
+
+// Show/hide password eye toggles
+document.querySelectorAll('[data-toggle-secret]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const targetId = btn.getAttribute('data-toggle-secret');
+    const input = targetId ? $(targetId) : null;
+    if (!input) return;
+    input.type = input.type === 'password' ? 'text' : 'password';
+  });
+});
+
+// Clear Youdao credentials button
+$('clearYoudaoBtn').addEventListener('click', () => {
+  $('youdaoAppKey').value = '';
+  $('youdaoAppSecret').value = '';
+  $('testMsgYoudao').className = 'test-msg';
+  $('testMsgYoudao').textContent = '已清空有道应用 ID 与应用密钥，点击底部「保存全部配置」后生效';
+});
+
+async function runProviderConnectivityTest(provider, btnId, msgId) {
+  const btn = $(btnId);
+  const msgEl = $(msgId);
+  const form = collectForm();
+
+  const endpoint = form.endpoints[provider];
+  await ensureHostPermission(endpoint);
+
+  btn.disabled = true;
+  const origLabel = btn.textContent;
+  btn.textContent = '测试中…';
+  msgEl.className = 'test-msg';
+  msgEl.textContent = '正在请求接口探测连通性…';
+
+  const payload =
+    provider === 'youdao'
+      ? {
+          provider: 'youdao',
+          endpoint,
+          model: form.models.youdao,
+          appKey: form.apiKeys.youdaoAppKey,
+          appSecret: form.apiKeys.youdaoAppSecret
+        }
+      : {
+          provider,
+          endpoint,
+          model: form.models[provider],
+          apiKey: form.apiKeys[provider],
+          deepseekThinking: provider === 'deepseek' ? form.deepseekThinking : undefined,
+          qwenThinking: provider === 'qwen' ? form.qwenThinking : undefined
+        };
+
+  chrome.runtime.sendMessage({ type: 'LUMINA_TEST_MODEL', payload }, (res) => {
+    btn.disabled = false;
+    btn.textContent = origLabel;
+
+    if (chrome.runtime.lastError || !res?.ok) {
+      msgEl.className = 'test-msg err';
+      msgEl.textContent = res?.error || chrome.runtime.lastError?.message || '连通性测试失败';
+      return;
+    }
+    const { latencyMs, model, sampleOutput } = res.data;
+    const latestForm = collectForm();
+    const hasKeyFor = (p) => {
+      if (p === 'youdao') return Boolean(latestForm.apiKeys.youdaoAppKey && latestForm.apiKeys.youdaoAppSecret);
+      return Boolean(latestForm.apiKeys[p]);
+    };
+    let switchedNote = '';
+    if (latestForm.provider !== provider && !hasKeyFor(latestForm.provider)) {
+      latestForm.provider = provider;
+      $('provider').value = provider;
+      switchedNote = ' · 已自动设为首选引擎';
+    }
+    chrome.storage.local.set({ luminaSettings: latestForm }, () => {
+      msgEl.className = 'test-msg ok';
+      msgEl.textContent = `已连通（${model}）· ${latencyMs}ms · 响应：“${sampleOutput}” · 已自动保存${switchedNote}`;
+    });
+  });
+}
+
+$('testGeminiBtn').addEventListener('click', () =>
+  runProviderConnectivityTest('gemini', 'testGeminiBtn', 'testMsgGemini')
+);
+$('testDeepseekBtn').addEventListener('click', () =>
+  runProviderConnectivityTest('deepseek', 'testDeepseekBtn', 'testMsgDeepseek')
+);
+$('testQwenBtn').addEventListener('click', () =>
+  runProviderConnectivityTest('qwen', 'testQwenBtn', 'testMsgQwen')
+);
+$('testYoudaoBtn').addEventListener('click', () =>
+  runProviderConnectivityTest('youdao', 'testYoudaoBtn', 'testMsgYoudao')
+);
+
+$('ttsEngine').addEventListener('change', updateTtsEngineUI);
+$('ttsAuthMode').addEventListener('change', updateTtsAuthUI);
+$('googleTtsSaJson').addEventListener('input', (e) => updateSaHint(e.target.value));
+$('saFileInput').addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const text = typeof reader.result === 'string' ? reader.result : '';
+    $('googleTtsSaJson').value = text;
+    updateSaHint(text);
+  };
+  reader.readAsText(file);
+});
+
+rateInput.addEventListener('input', () => {
+  rateVal.textContent = Number(rateInput.value).toFixed(2);
+});
+
+chrome.storage.local.get('luminaSettings', (res) => {
+  hydrateForm(mergeSettings(res?.luminaSettings || {}));
+});
+
+$('provider').addEventListener('change', () => {
+  chrome.runtime.sendMessage({
+    type: 'LUMINA_UPDATE_PREF',
+    payload: { provider: $('provider').value }
+  });
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.luminaSettings?.newValue) {
+    const nextVal = changes.luminaSettings.newValue;
+    if (nextVal.provider) $('provider').value = nextVal.provider;
+    if (nextVal.targetLang) $('targetLang').value = nextVal.targetLang;
+  }
+});
+
+$('saveBtn').addEventListener('click', async () => {
+  const next = collectForm();
+  await ensureHostPermission(next.endpoints[next.provider]);
+  if (next.tts.engine === 'gemini-tts') {
+    await ensureHostPermission(next.endpoints.geminiTts);
+  }
+  chrome.storage.local.set({ luminaSettings: next }, () => {
+    statusEl.textContent = '配置已保存并立即生效';
+    setTimeout(() => { statusEl.textContent = ''; }, 2400);
+  });
+});
+
+function countConfiguredSecrets(cfg) {
+  const keys = cfg?.apiKeys || {};
+  let count = 0;
+  if (keys.deepseek) count++;
+  if (keys.gemini) count++;
+  if (keys.qwen) count++;
+  if (keys.youdaoAppKey && keys.youdaoAppSecret) count++;
+  if (keys.googleTtsServiceAccount || keys.googleTts) count++;
+  if (keys.geminiTts) count++;
+  return count;
+}
+
+$('exportConfigBtn').addEventListener('click', () => {
+  const current = collectForm();
+  const payload = {
+    app: 'Lumina Translate',
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    settings: current
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'lumina-translate-config.json';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+
+  const count = countConfiguredSecrets(current);
+  const backupStatus = $('backupStatus');
+  backupStatus.className = 'test-msg ok';
+  backupStatus.textContent = `已导出配置备份 lumina-translate-config.json（包含 ${count} 项已配置密钥），请妥善保存在本地。`;
+});
+
+$('importConfigBtn').addEventListener('click', () => {
+  $('importConfigFile').value = '';
+  $('importConfigFile').click();
+});
+
+$('importConfigFile').addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const backupStatus = $('backupStatus');
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const parsed = JSON.parse(typeof reader.result === 'string' ? reader.result : '');
+      const rawSettings = parsed?.settings && typeof parsed.settings === 'object' ? parsed.settings : parsed;
+      if (!rawSettings || typeof rawSettings !== 'object' || (!rawSettings.apiKeys && !rawSettings.models && !rawSettings.provider)) {
+        throw new Error('文件格式不匹配，请选择由 Lumina 导出的 .json 备份文件。');
+      }
+      const restored = mergeSettings(rawSettings);
+      hydrateForm(restored);
+      const saved = collectForm();
+      chrome.storage.local.set({ luminaSettings: saved }, () => {
+        const count = countConfiguredSecrets(saved);
+        backupStatus.className = 'test-msg ok';
+        backupStatus.textContent = `已一键恢复配置并自动保存（含 ${count} 项 API 密钥，所有配置立即生效）。`;
+        statusEl.textContent = '已导入并保存配置';
+        setTimeout(() => { statusEl.textContent = ''; }, 2400);
+      });
+    } catch (err) {
+      backupStatus.className = 'test-msg err';
+      backupStatus.textContent = err?.message || '配置文件解析失败，请检查文件是否为有效的 JSON 备份。';
+    }
+  };
+  reader.readAsText(file);
+});
+
+function base64ToUint8Array(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function stopTtsPlayback() {
+  ttsTestSeq += 1;
+  if (currentTtsAudio) {
+    currentTtsAudio.onended = null;
+    currentTtsAudio.onerror = null;
+    currentTtsAudio.pause();
+    currentTtsAudio = null;
+  }
+  if (currentTtsBlobUrl) {
+    try {
+      URL.revokeObjectURL(currentTtsBlobUrl);
+    } catch {
+      // ignore
+    }
+    currentTtsBlobUrl = null;
+  }
+  testUtterances = [];
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+  }
+  activeTtsLang = null;
+  $('testTtsEnBtn').textContent = '测试英文朗读';
+  $('testTtsZhBtn').textContent = '测试中文朗读';
+  $('testTtsMixBtn').textContent = '测试中英混读';
+}
+
+function runTtsTest(langKey) {
+  if (activeTtsLang === langKey) {
+    stopTtsPlayback();
+    ttsTestStatusEl.className = 'test-msg';
+    ttsTestStatusEl.textContent = '已停止朗读';
+    return;
+  }
+
+  stopTtsPlayback();
+  const next = collectForm();
+  const isEn = langKey === 'en';
+  const isMix = langKey === 'mix';
+  const voicePersona = next.tts.voicePersona || 'Kore';
+  const lang = isEn ? 'en-US' : 'zh-CN';
+  const labelText = isMix ? '中英混读' : isEn ? '英文' : '中文';
+  const btnId = isMix ? 'testTtsMixBtn' : isEn ? 'testTtsEnBtn' : 'testTtsZhBtn';
+  const sampleText = isMix
+    ? '采用 Apple Liquid Glass 设计语言，让 clarity and tactile precision 融入每一次划词阅读。'
+    : isEn
+      ? 'Precision and restraint turn software into an effortless instrument.'
+      : '极简与克制，让阅读与翻译在指尖自然流淌。';
+
+  const isGeminiTts = next.tts.engine === 'gemini-tts';
+  const geminiTtsModel = next.tts.geminiTtsModel || 'gemini-3.8-flash-lite-tts';
+
+  chrome.storage.local.set({ luminaSettings: next }, async () => {
+    const reqId = ttsTestSeq;
+    if (isGeminiTts) {
+      await ensureHostPermission(next.endpoints.geminiTts);
+    }
+    if (reqId !== ttsTestSeq) return;
+    activeTtsLang = langKey;
+    $(btnId).textContent = `停止${labelText}`;
+    ttsTestStatusEl.className = 'test-msg';
+    ttsTestStatusEl.textContent = isGeminiTts
+      ? `正在请求 Gemini-TTS（${geminiTtsModel} · ${voicePersona}）…`
+      : isMix
+        ? `正在并行合成 Chirp 3: HD · ${voicePersona} 中英混读…`
+        : `正在请求 Google Cloud TTS（Chirp 3: HD · ${voicePersona}）…`;
+
+    const startedAt = Date.now();
+    chrome.runtime.sendMessage(
+      {
+        type: 'LUMINA_TTS',
+        payload: {
+          text: sampleText,
+          lang,
+          voicePersona,
+          ttsEngine: next.tts.engine,
+          geminiTtsModel,
+          ttsStylePrompt: next.tts.ttsStylePrompt
+        }
+      },
+      (res) => {
+        if (reqId !== ttsTestSeq) return;
+        if (chrome.runtime.lastError || !res?.ok) {
+          stopTtsPlayback();
+          ttsTestStatusEl.className = 'test-msg err';
+          ttsTestStatusEl.textContent = res?.error || chrome.runtime.lastError?.message || '语音合成失败';
+          return;
+        }
+        if (res.data?.fallbackToSystemTts || !res.data?.audioContent) {
+          if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+            stopTtsPlayback();
+            ttsTestStatusEl.className = 'test-msg err';
+            ttsTestStatusEl.textContent = '未配置云端 TTS，且当前浏览器不支持系统语音。';
+            return;
+          }
+          window.speechSynthesis.cancel();
+          const voices = window.speechSynthesis.getVoices();
+          const pickVoice = (prefix) =>
+            voices.find(
+              (v) =>
+                v.lang.toLowerCase().startsWith(prefix) &&
+                /natural|enhanced|google|samantha|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i.test(v.name)
+            ) || voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+          const queue =
+            Array.isArray(res.data?.segments) && res.data.segments.length > 0
+              ? res.data.segments
+              : [{ lang, text: sampleText }];
+          const rate = Math.min(1.6, Math.max(0.65, Number(res.data?.speakingRate || 1.0)));
+          ttsTestStatusEl.className = 'test-msg ok';
+          ttsTestStatusEl.textContent = `${res.data?.reason || '未配置云端 TTS，已降级为系统自带语音'}（正在朗读${labelText}）`;
+          testUtterances = [];
+          queue.forEach((seg, idx) => {
+            const utter = new SpeechSynthesisUtterance(seg.text);
+            const targetLang = seg.lang && seg.lang.startsWith('zh') ? 'zh-CN' : 'en-US';
+            utter.lang = targetLang;
+            utter.rate = rate;
+            const preferred = pickVoice(targetLang.startsWith('zh') ? 'zh' : 'en');
+            if (preferred) utter.voice = preferred;
+            utter.onend = () => {
+              testUtterances = testUtterances.filter((u) => u !== utter);
+              if (idx === queue.length - 1 && reqId === ttsTestSeq) {
+                stopTtsPlayback();
+                ttsTestStatusEl.className = 'test-msg ok';
+                ttsTestStatusEl.textContent = `${labelText}系统自带语音朗读完成（如需高质量云端音色，可配置 GCP TTS 或 Gemini-TTS）`;
+              }
+            };
+            utter.onerror = () => {
+              testUtterances = testUtterances.filter((u) => u !== utter);
+              if (reqId === ttsTestSeq) stopTtsPlayback();
+            };
+            testUtterances.push(utter);
+            window.speechSynthesis.speak(utter);
+          });
+          return;
+        }
+        const elapsed = Date.now() - startedAt;
+        const segNote = res.data.bilingualStitched ? ` · ${res.data.segmentCount} 段无缝拼接` : '';
+        ttsTestStatusEl.className = 'test-msg ok';
+        ttsTestStatusEl.textContent = `正在播放${labelText}：${res.data.voiceName}${segNote}（${elapsed}ms）`;
+
+        const safeMime = res.data.mimeType === 'audio/mp3' ? 'audio/mpeg' : (res.data.mimeType || 'audio/mpeg');
+        const blob = new Blob([base64ToUint8Array(res.data.audioContent)], { type: safeMime });
+        const blobUrl = URL.createObjectURL(blob);
+        const audio = new Audio(blobUrl);
+        currentTtsAudio = audio;
+        currentTtsBlobUrl = blobUrl;
+        audio.onended = () => {
+          if (reqId !== ttsTestSeq) return;
+          stopTtsPlayback();
+          ttsTestStatusEl.className = 'test-msg ok';
+          ttsTestStatusEl.textContent = `${labelText}朗读测试通过（${res.data.voiceName}${segNote}）`;
+        };
+        audio.onerror = () => {
+          if (reqId !== ttsTestSeq) return;
+          stopTtsPlayback();
+          ttsTestStatusEl.className = 'test-msg err';
+          ttsTestStatusEl.textContent = '音频播放失败，请检查系统音量或重试。';
+        };
+        audio.play().catch(() => {
+          if (reqId !== ttsTestSeq) return;
+          stopTtsPlayback();
+          ttsTestStatusEl.className = 'test-msg err';
+          ttsTestStatusEl.textContent = '浏览器阻止了自动播放，请再次点击测试按钮。';
+        });
+      }
+    );
+  });
+}
+
+$('testTtsEnBtn').addEventListener('click', () => runTtsTest('en'));
+$('testTtsZhBtn').addEventListener('click', () => runTtsTest('zh'));
+$('testTtsMixBtn').addEventListener('click', () => runTtsTest('mix'));

@@ -1,0 +1,1545 @@
+(() => {
+  // Cleanly tear down any older injected instance (e.g. after extension reload/update)
+  if (typeof window.__LUMINA_CLEANUP__ === 'function') {
+    try {
+      window.__LUMINA_CLEANUP__();
+    } catch {
+      // ignore cleanup errors from invalidated context
+    }
+  }
+  const staleHost = document.getElementById('lumina-translate-shadow-host');
+  if (staleHost) staleHost.remove();
+
+  let settings = {
+    provider: 'deepseek',
+    targetLang: 'zh-CN',
+    style: 'natural',
+    triggerMode: 'icon',
+    theme: 'adaptive'
+  };
+  let settingsLoaded = false;
+
+  let hostEl = null;
+  let shadow = null;
+  let triggerBtn = null;
+  let cardEl = null;
+  let currentAudio = null;
+  let currentBlobUrl = null;
+  let audioCtx = null;
+  let currentSourceNode = null;
+  let activeOffscreenPlaybackId = null;
+  let speechRequestSeq = 0;
+  let translateRequestSeq = 0;
+  let activeAudioRole = null;
+  let activeUtterances = [];
+  let isPinned = false;
+  let lastSelectionText = '';
+  let lastRect = null;
+  let mouseUpTimer = null;
+  let activeDragCleanup = null;
+  let savedCardSize = { width: 376, height: null };
+  try {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.getVoices();
+    }
+  } catch {
+    // ignore
+  }
+  let currentState = {
+    sourceText: '',
+    translatedText: '',
+    sourceLang: 'en-US',
+    targetLang: 'zh-CN',
+    provider: 'deepseek'
+  };
+
+  function isContextValid() {
+    try {
+      return Boolean(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  }
+
+  function safeSendMessage(message, callback) {
+    if (!isContextValid()) {
+      callback?.({ ok: false, contextInvalidated: true, error: 'Lumina 插件已更新，请刷新当前网页（F5）后继续使用。' });
+      return;
+    }
+    try {
+      chrome.runtime.sendMessage(message, (res) => {
+        try {
+          if (chrome.runtime.lastError) {
+            const msg = chrome.runtime.lastError.message || '';
+            const invalidated = /invalidated|receiving end does not exist/i.test(msg);
+            callback?.({
+              ok: false,
+              contextInvalidated: invalidated,
+              error: invalidated
+                ? 'Lumina 插件已更新，请刷新当前网页（F5）后继续使用。'
+                : msg || '扩展通信失败'
+            });
+            return;
+          }
+          callback?.(res);
+        } catch {
+          callback?.({ ok: false, contextInvalidated: true, error: 'Lumina 插件已更新，请刷新当前网页（F5）后继续使用。' });
+        }
+      });
+    } catch {
+      callback?.({ ok: false, contextInvalidated: true, error: 'Lumina 插件已更新，请刷新当前网页（F5）后继续使用。' });
+    }
+  }
+
+  function loadSettings() {
+    if (!isContextValid()) return;
+    try {
+      chrome.storage.local.get(['luminaSettings', 'luminaCardSize'], (res) => {
+        if (chrome.runtime.lastError) return;
+        settingsLoaded = true;
+        if (res?.luminaSettings) {
+          settings = { ...settings, ...res.luminaSettings };
+          applyTheme();
+        }
+        if (res?.luminaCardSize && typeof res.luminaCardSize === 'object') {
+          const w = Number(res.luminaCardSize.width);
+          const h = res.luminaCardSize.height == null ? null : Number(res.luminaCardSize.height);
+          savedCardSize = {
+            width: Number.isFinite(w) ? Math.max(300, Math.min(760, Math.round(w))) : 376,
+            height: h !== null && Number.isFinite(h) ? Math.max(185, Math.min(760, Math.round(h))) : null
+          };
+          applySavedCardSize();
+        }
+      });
+    } catch {
+      // ignore invalidated context
+    }
+  }
+
+  function applySavedCardSize() {
+    if (!cardEl) return;
+    cardEl.style.width = `${savedCardSize.width}px`;
+    if (savedCardSize.height) {
+      cardEl.style.height = `${savedCardSize.height}px`;
+      cardEl.classList.add('is-sized');
+    } else {
+      cardEl.style.height = '';
+      cardEl.classList.remove('is-sized');
+    }
+  }
+
+  function persistCardSize() {
+    if (!isContextValid()) return;
+    try {
+      chrome.storage.local.set({ luminaCardSize: savedCardSize });
+    } catch {
+      // ignore
+    }
+  }
+
+  const handleStorageChange = (changes, area) => {
+    if (area === 'local' && changes.luminaSettings?.newValue) {
+      settingsLoaded = true;
+      settings = { ...settings, ...changes.luminaSettings.newValue };
+      applyTheme();
+    }
+  };
+  try {
+    chrome.storage.onChanged.addListener(handleStorageChange);
+  } catch {
+    // ignore
+  }
+
+  function isDarkMode() {
+    if (settings.theme === 'dark') return true;
+    if (settings.theme === 'light') return false;
+    return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+
+  const STYLES = `
+    :host {
+      all: initial;
+      position: fixed;
+      top: 0;
+      left: 0;
+      z-index: 2147483647;
+      pointer-events: none;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    * { box-sizing: border-box; }
+
+    .lumina-root {
+      --glass-grad: linear-gradient(160deg, rgba(255, 255, 255, 0.88) 0%, rgba(246, 250, 255, 0.76) 54%, rgba(238, 246, 255, 0.84) 100%);
+      --trigger-grad: linear-gradient(155deg, rgba(255, 255, 255, 0.94) 0%, rgba(240, 247, 255, 0.84) 100%);
+      --glass-border: rgba(255, 255, 255, 0.92);
+      --glass-stroke: rgba(15, 23, 42, 0.1);
+      --glass-highlight: rgba(255, 255, 255, 0.99);
+      --glass-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.54) 0%, rgba(255, 255, 255, 0.08) 18%, transparent 42%);
+      --footer-tint: rgba(255, 255, 255, 0.34);
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #5d6a7f;
+      --accent: #0071e3;
+      --accent-soft: rgba(0, 113, 227, 0.13);
+      --divider: rgba(15, 23, 42, 0.08);
+      --shadow: 0 28px 68px -18px rgba(15, 23, 42, 0.28), 0 8px 22px -6px rgba(15, 23, 42, 0.1);
+      --btn-hover: rgba(15, 23, 42, 0.06);
+    }
+
+    .lumina-root.dark {
+      --glass-grad: linear-gradient(160deg, rgba(32, 39, 54, 0.86) 0%, rgba(20, 25, 36, 0.8) 54%, rgba(15, 19, 29, 0.88) 100%);
+      --trigger-grad: linear-gradient(155deg, rgba(40, 48, 66, 0.9) 0%, rgba(22, 27, 39, 0.86) 100%);
+      --glass-border: rgba(255, 255, 255, 0.19);
+      --glass-stroke: rgba(255, 255, 255, 0.08);
+      --glass-highlight: rgba(255, 255, 255, 0.28);
+      --glass-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.02) 18%, transparent 40%);
+      --footer-tint: rgba(255, 255, 255, 0.025);
+      --text-primary: #f8fafc;
+      --text-secondary: #cbd5e1;
+      --text-muted: #94a3b8;
+      --accent: #4ea5ff;
+      --accent-soft: rgba(78, 165, 255, 0.22);
+      --divider: rgba(255, 255, 255, 0.1);
+      --shadow: 0 32px 76px -16px rgba(0, 0, 0, 0.78), 0 8px 24px -6px rgba(0, 0, 0, 0.52);
+      --btn-hover: rgba(255, 255, 255, 0.1);
+    }
+
+    .lumina-trigger {
+      position: fixed;
+      pointer-events: auto;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      width: 36px;
+      height: 36px;
+      border-radius: 13px;
+      border: 1px solid var(--glass-border);
+      outline: 0.5px solid var(--glass-stroke);
+      background: var(--trigger-grad);
+      backdrop-filter: blur(30px) saturate(215%);
+      -webkit-backdrop-filter: blur(30px) saturate(215%);
+      box-shadow: inset 0 1.5px 0 var(--glass-highlight), 0 14px 30px -8px rgba(15, 23, 42, 0.28);
+      color: var(--text-primary);
+      cursor: pointer;
+      opacity: 0;
+      transform: translate3d(0, 4px, 0) scale(0.9);
+      transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 180ms cubic-bezier(0.16, 1, 0.3, 1), color 140ms ease;
+    }
+
+    .lumina-trigger.visible {
+      display: flex;
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+
+    .lumina-trigger:hover {
+      transform: translate3d(0, -1px, 0) scale(1.05);
+      color: var(--accent);
+    }
+
+    .lumina-card {
+      position: fixed;
+      pointer-events: auto;
+      display: none;
+      flex-direction: column;
+      width: 376px;
+      min-width: 300px;
+      max-width: calc(100vw - 24px);
+      max-height: calc(100vh - 24px);
+      border-radius: 23px;
+      background: var(--glass-grad);
+      backdrop-filter: blur(42px) saturate(225%);
+      -webkit-backdrop-filter: blur(42px) saturate(225%);
+      border: 1px solid var(--glass-border);
+      outline: 0.5px solid var(--glass-stroke);
+      box-shadow:
+        inset 0 1.5px 0 var(--glass-highlight),
+        inset 0 -1px 0 rgba(15, 23, 42, 0.05),
+        var(--shadow);
+      color: var(--text-primary);
+      overflow: hidden;
+      opacity: 0;
+      transform: translate3d(0, 8px, 0) scale(0.965);
+      transition: opacity 170ms cubic-bezier(0.16, 1, 0.3, 1), transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    .lumina-card::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      background: var(--glass-sheen);
+      z-index: 0;
+    }
+
+    .lumina-card > * {
+      position: relative;
+      z-index: 1;
+    }
+
+    .lumina-card.visible {
+      display: flex;
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+
+    .lumina-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--divider);
+      cursor: grab;
+      user-select: none;
+    }
+
+    .lumina-header:active { cursor: grabbing; }
+
+    .lumina-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+
+    .lumina-brand {
+      color: var(--text-primary);
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .lumina-lang-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 2px 7px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 140ms ease, color 140ms ease;
+    }
+
+    .lumina-lang-btn:hover {
+      background: var(--btn-hover);
+      color: var(--accent);
+    }
+
+    .lumina-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .lumina-icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 9px;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: background 140ms ease, color 140ms ease, transform 120ms ease;
+    }
+
+    .lumina-icon-btn:hover {
+      background: var(--btn-hover);
+      color: var(--text-primary);
+    }
+
+    .lumina-icon-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .lumina-youdao-btn {
+      display: inline-flex;
+      background: rgba(225, 29, 72, 0.09);
+      color: #e11d48;
+      text-decoration: none;
+    }
+
+    .lumina-youdao-btn:hover {
+      background: rgba(225, 29, 72, 0.18);
+      color: #be123c;
+    }
+
+    .lumina-root.dark .lumina-youdao-btn {
+      background: rgba(251, 113, 133, 0.14);
+      color: #fb7185;
+    }
+
+    .lumina-root.dark .lumina-youdao-btn:hover {
+      background: rgba(251, 113, 133, 0.24);
+      color: #fda4af;
+    }
+
+    .lumina-reload-btn {
+      margin-top: 8px;
+      border: 1px solid var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .lumina-body {
+      padding: 14px 16px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      flex: 1 1 auto;
+      min-height: 84px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+
+    .lumina-card.is-sized .lumina-body {
+      max-height: none;
+    }
+
+    .lumina-block {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .lumina-source-text {
+      flex: 1;
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--text-secondary);
+      word-break: break-word;
+    }
+
+    .lumina-divider {
+      height: 1px;
+      background: var(--divider);
+      width: 100%;
+    }
+
+    .lumina-target-text {
+      flex: 1;
+      font-size: 14.5px;
+      line-height: 1.62;
+      font-weight: 500;
+      color: var(--text-primary);
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+
+    .lumina-error {
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: #dc2626;
+    }
+
+    .lumina-root.dark .lumina-error { color: #f87171; }
+
+    .lumina-skeleton {
+      height: 14px;
+      border-radius: 6px;
+      background: linear-gradient(90deg, var(--divider) 25%, var(--btn-hover) 50%, var(--divider) 75%);
+      background-size: 200% 100%;
+      animation: luminaShimmer 1.1s ease-in-out infinite;
+    }
+
+    .lumina-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 22px 9px 14px;
+      border-top: 1px solid var(--divider);
+      background: var(--footer-tint);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+
+    .lumina-resize-e {
+      position: absolute;
+      top: 16px;
+      right: 0;
+      bottom: 16px;
+      width: 6px;
+      cursor: ew-resize;
+      z-index: 6;
+    }
+
+    .lumina-resize-w {
+      position: absolute;
+      top: 16px;
+      left: 0;
+      bottom: 16px;
+      width: 6px;
+      cursor: ew-resize;
+      z-index: 6;
+    }
+
+    .lumina-resize-s {
+      position: absolute;
+      left: 16px;
+      right: 16px;
+      bottom: 0;
+      height: 6px;
+      cursor: ns-resize;
+      z-index: 6;
+    }
+
+    .lumina-resize-sw {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      width: 14px;
+      height: 14px;
+      cursor: nesw-resize;
+      z-index: 7;
+    }
+
+    .lumina-resize-se {
+      position: absolute;
+      right: 0;
+      bottom: 0;
+      width: 14px;
+      height: 14px;
+      cursor: nwse-resize;
+      z-index: 7;
+    }
+
+    .lumina-body::-webkit-scrollbar {
+      width: 5px;
+      height: 5px;
+    }
+
+    .lumina-body::-webkit-scrollbar-button {
+      display: none;
+      width: 0;
+      height: 0;
+    }
+
+    .lumina-body::-webkit-scrollbar-track,
+    .lumina-body::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+
+    .lumina-body::-webkit-scrollbar-thumb {
+      background: rgba(100, 116, 139, 0.28);
+      border-radius: 999px;
+    }
+
+    .lumina-body::-webkit-scrollbar-thumb:hover {
+      background: rgba(100, 116, 139, 0.45);
+    }
+
+    .lumina-provider-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .lumina-provider-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 3px 7px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 140ms ease, color 140ms ease;
+    }
+
+    .lumina-provider-btn:hover {
+      background: var(--btn-hover);
+      color: var(--text-primary);
+    }
+
+    .lumina-provider-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    @keyframes luminaShimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+  `;
+
+  function createSvg(pathD, size = 15) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.9');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    pathD.forEach((d) => {
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', d);
+      svg.appendChild(path);
+    });
+    return svg;
+  }
+
+  const ICONS = {
+    spark: ['M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z'],
+    speaker: ['M11 5L6 9H2v6h4l5 4V5z', 'M15.54 8.46a5 5 0 0 1 0 7.07', 'M19.07 4.93a10 10 0 0 1 0 14.14'],
+    stop: ['M6 6h12v12H6z'],
+    copy: ['M9 9h11v11H9z', 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'],
+    check: ['M20 6L9 17l-5-5'],
+    pin: ['M12 17v5', 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1h1V4H7v2h1a1 1 0 0 1 1 1v3.76z'],
+    settings: ['M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z'],
+    book: ['M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z', 'M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z'],
+    close: ['M18 6L6 18', 'M6 6l12 12']
+  };
+
+  let rootEl, langMetaEl, sourceTextEl, targetContainerEl, sourceSpeakBtn, targetSpeakBtn, copyBtn, pinBtn, youdaoDictLink, ttsHintEl, providerBtns = {};
+
+  function ensureUI() {
+    if (hostEl) return;
+    hostEl = document.createElement('div');
+    hostEl.id = 'lumina-translate-shadow-host';
+    shadow = hostEl.attachShadow({ mode: 'open' });
+
+    const styleEl = document.createElement('style');
+    styleEl.textContent = STYLES;
+    shadow.appendChild(styleEl);
+
+    rootEl = document.createElement('div');
+    rootEl.className = 'lumina-root';
+    shadow.appendChild(rootEl);
+
+    // Floating micro trigger
+    triggerBtn = document.createElement('button');
+    triggerBtn.className = 'lumina-trigger';
+    triggerBtn.title = 'Lumina 翻译';
+    triggerBtn.appendChild(createSvg(ICONS.spark, 16));
+    triggerBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+    triggerBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      hideTrigger();
+      openCardAtRect(lastRect, lastSelectionText);
+    });
+    rootEl.appendChild(triggerBtn);
+
+    // Main Apple Crystal Popover Card
+    cardEl = document.createElement('div');
+    cardEl.className = 'lumina-card';
+    cardEl.addEventListener('mousedown', (e) => e.stopPropagation());
+
+    // Header
+    const header = document.createElement('div');
+    header.className = 'lumina-header';
+
+    const meta = document.createElement('div');
+    meta.className = 'lumina-meta';
+    const brand = document.createElement('span');
+    brand.className = 'lumina-brand';
+    brand.textContent = 'Lumina';
+    const dot = document.createElement('span');
+    dot.textContent = '·';
+    langMetaEl = document.createElement('button');
+    langMetaEl.className = 'lumina-lang-btn';
+    langMetaEl.title = '点击快速切换中英文翻译方向';
+    langMetaEl.textContent = 'EN ⇄ 中文';
+    langMetaEl.addEventListener('click', () => {
+      const nextTarget = (currentState.targetLang || settings.targetLang || 'zh-CN').startsWith('zh') ? 'en-US' : 'zh-CN';
+      settings.targetLang = nextTarget;
+      safeSendMessage({ type: 'LUMINA_UPDATE_PREF', payload: { targetLang: nextTarget } });
+      const nextText = currentState.translatedText || currentState.sourceText;
+      if (nextText) runTranslation(nextText, currentState.provider, nextTarget);
+    });
+    meta.append(brand, dot, langMetaEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'lumina-actions';
+
+    youdaoDictLink = document.createElement('a');
+    youdaoDictLink.className = 'lumina-icon-btn lumina-youdao-btn';
+    youdaoDictLink.href = 'https://dict.youdao.com/';
+    youdaoDictLink.title = '前往网页版有道词典查询';
+    youdaoDictLink.setAttribute('aria-label', '前往网页版有道词典查询');
+    youdaoDictLink.target = '_blank';
+    youdaoDictLink.rel = 'noopener noreferrer';
+    youdaoDictLink.appendChild(createSvg(ICONS.book, 14));
+
+    pinBtn = document.createElement('button');
+    pinBtn.className = 'lumina-icon-btn';
+    pinBtn.title = '固定窗口';
+    pinBtn.appendChild(createSvg(ICONS.pin, 14));
+    pinBtn.addEventListener('click', () => {
+      isPinned = !isPinned;
+      pinBtn.classList.toggle('active', isPinned);
+    });
+
+    copyBtn = document.createElement('button');
+    copyBtn.className = 'lumina-icon-btn';
+    copyBtn.title = '复制译文';
+    copyBtn.appendChild(createSvg(ICONS.copy, 14));
+    copyBtn.addEventListener('click', async () => {
+      if (!currentState.translatedText) return;
+      await navigator.clipboard.writeText(currentState.translatedText).catch(() => {});
+      copyBtn.replaceChildren(createSvg(ICONS.check, 14));
+      copyBtn.classList.add('active');
+      setTimeout(() => {
+        copyBtn.replaceChildren(createSvg(ICONS.copy, 14));
+        copyBtn.classList.remove('active');
+      }, 1200);
+    });
+
+    const settingsBtn = document.createElement('button');
+    settingsBtn.className = 'lumina-icon-btn';
+    settingsBtn.title = '打开扩展设置';
+    settingsBtn.appendChild(createSvg(ICONS.settings, 14));
+    settingsBtn.addEventListener('click', () => {
+      safeSendMessage({ type: 'LUMINA_OPEN_OPTIONS' });
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'lumina-icon-btn';
+    closeBtn.title = '关闭';
+    closeBtn.appendChild(createSvg(ICONS.close, 14));
+    closeBtn.addEventListener('click', () => hideCard(true));
+
+    actions.append(youdaoDictLink, pinBtn, copyBtn, settingsBtn, closeBtn);
+    header.append(meta, actions);
+    makeDraggable(header, cardEl);
+
+    // Body
+    const body = document.createElement('div');
+    body.className = 'lumina-body';
+
+    const sourceBlock = document.createElement('div');
+    sourceBlock.className = 'lumina-block';
+    sourceTextEl = document.createElement('div');
+    sourceTextEl.className = 'lumina-source-text';
+    sourceSpeakBtn = document.createElement('button');
+    sourceSpeakBtn.className = 'lumina-icon-btn';
+    sourceSpeakBtn.title = 'Google Cloud TTS 朗读原文';
+    sourceSpeakBtn.appendChild(createSvg(ICONS.speaker, 15));
+    sourceSpeakBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      speakText('source');
+    });
+    sourceBlock.append(sourceTextEl, sourceSpeakBtn);
+
+    const divider = document.createElement('div');
+    divider.className = 'lumina-divider';
+
+    const targetBlock = document.createElement('div');
+    targetBlock.className = 'lumina-block';
+    targetContainerEl = document.createElement('div');
+    targetContainerEl.className = 'lumina-target-text';
+    targetSpeakBtn = document.createElement('button');
+    targetSpeakBtn.className = 'lumina-icon-btn';
+    targetSpeakBtn.title = 'Google Cloud TTS 朗读译文';
+    targetSpeakBtn.appendChild(createSvg(ICONS.speaker, 15));
+    targetSpeakBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      speakText('target');
+    });
+    targetBlock.append(targetContainerEl, targetSpeakBtn);
+
+    body.append(sourceBlock, divider, targetBlock);
+
+    // Footer (Quick provider switcher)
+    const footer = document.createElement('div');
+    footer.className = 'lumina-footer';
+
+    const providerSwitch = document.createElement('div');
+    providerSwitch.className = 'lumina-provider-switch';
+    [
+      { id: 'gemini', label: 'Gemini' },
+      { id: 'deepseek', label: 'DeepSeek' },
+      { id: 'qwen', label: 'Qwen' },
+      { id: 'youdao', label: '有道' }
+    ].forEach((p) => {
+      const btn = document.createElement('button');
+      btn.className = 'lumina-provider-btn';
+      btn.textContent = p.label;
+      btn.addEventListener('click', () => {
+        currentState.provider = p.id;
+        settings.provider = p.id;
+        settingsLoaded = true;
+        updateProviderButtons();
+        safeSendMessage({ type: 'LUMINA_UPDATE_PREF', payload: { provider: p.id } });
+        runTranslation(currentState.sourceText, p.id);
+      });
+      providerBtns[p.id] = btn;
+      providerSwitch.appendChild(btn);
+    });
+
+    ttsHintEl = document.createElement('span');
+    ttsHintEl.textContent = 'Google Cloud TTS';
+    footer.append(providerSwitch, ttsHintEl);
+
+    cardEl.append(header, body, footer);
+    attachCardResizeHandles(cardEl);
+    applySavedCardSize();
+    rootEl.appendChild(cardEl);
+    document.documentElement.appendChild(hostEl);
+    applyTheme();
+  }
+
+  function updateTtsHint() {
+    const isGeminiTts = settings.tts?.engine === 'gemini-tts';
+    const label = isGeminiTts ? 'Gemini-TTS' : 'Google Cloud TTS';
+    if (ttsHintEl) ttsHintEl.textContent = label;
+    if (sourceSpeakBtn) sourceSpeakBtn.title = `${label} 朗读原文`;
+    if (targetSpeakBtn) targetSpeakBtn.title = `${label} 朗读译文`;
+  }
+
+  function applyTheme() {
+    if (!rootEl) return;
+    rootEl.classList.toggle('dark', isDarkMode());
+    updateTtsHint();
+  }
+
+  function updateProviderButtons() {
+    Object.entries(providerBtns).forEach(([id, btn]) => {
+      btn.classList.toggle('active', id === currentState.provider);
+    });
+    if (youdaoDictLink) {
+      const q = (currentState.sourceText || '').trim();
+      youdaoDictLink.href = q
+        ? `https://dict.youdao.com/w/${encodeURIComponent(q)}/`
+        : 'https://dict.youdao.com/';
+    }
+  }
+
+  function makeDraggable(handle, target) {
+    handle.addEventListener('mousedown', (e) => {
+      if (e.target.closest('button, a')) return;
+      if (activeDragCleanup) activeDragCleanup();
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const rect = target.getBoundingClientRect();
+      const origLeft = rect.left;
+      const origTop = rect.top;
+      const cardW = target.offsetWidth || 376;
+      const cardH = target.offsetHeight || 220;
+      let pendingLeft = origLeft;
+      let pendingTop = origTop;
+      let rafId = null;
+
+      const flush = () => {
+        rafId = null;
+        target.style.left = `${pendingLeft}px`;
+        target.style.top = `${pendingTop}px`;
+      };
+
+      const onMove = (ev) => {
+        pendingLeft = Math.max(12, Math.min(window.innerWidth - cardW - 12, origLeft + (ev.clientX - startX)));
+        pendingTop = Math.max(12, Math.min(window.innerHeight - cardH - 12, origTop + (ev.clientY - startY)));
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(flush);
+        }
+      };
+
+      const cleanup = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', cleanup);
+        window.removeEventListener('blur', cleanup);
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        activeDragCleanup = null;
+      };
+
+      activeDragCleanup = cleanup;
+      window.addEventListener('mousemove', onMove, { passive: true });
+      window.addEventListener('mouseup', cleanup, { passive: true });
+      window.addEventListener('blur', cleanup, { passive: true });
+    });
+  }
+
+  function attachCardResizeHandles(target) {
+    const dirs = [
+      { dir: 'e', cls: 'lumina-resize-e', title: '拖动调整宽度' },
+      { dir: 'w', cls: 'lumina-resize-w', title: '拖动调整宽度' },
+      { dir: 's', cls: 'lumina-resize-s', title: '拖动调整高度' },
+      { dir: 'sw', cls: 'lumina-resize-sw', title: '拖动调整窗口大小' },
+      { dir: 'se', cls: 'lumina-resize-se', title: '拖动调整大小（双击还原默认尺寸）' }
+    ];
+
+    dirs.forEach(({ dir, cls, title }) => {
+      const handle = document.createElement('div');
+      handle.className = cls;
+      handle.title = title;
+      if (dir === 'se') {
+        handle.addEventListener('dblclick', (e) => {
+          e.stopPropagation();
+          savedCardSize = { width: 376, height: null };
+          applySavedCardSize();
+          persistCardSize();
+        });
+      }
+      handle.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeDragCleanup) activeDragCleanup();
+
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const rect = target.getBoundingClientRect();
+        const startW = rect.width || savedCardSize.width || 376;
+        const startH = rect.height || savedCardSize.height || 240;
+        const origLeft = rect.left;
+        const maxW = Math.min(760, window.innerWidth - 24);
+        const maxH = Math.min(760, window.innerHeight - 24);
+
+        let nextW = Math.round(startW);
+        let nextH = dir.includes('s') ? Math.round(startH) : savedCardSize.height;
+        let nextLeft = origLeft;
+        let rafId = null;
+
+        const flush = () => {
+          rafId = null;
+          target.style.width = `${nextW}px`;
+          if (nextH !== null) {
+            target.style.height = `${nextH}px`;
+            target.classList.add('is-sized');
+          }
+          if (dir.includes('w')) {
+            target.style.left = `${nextLeft}px`;
+          }
+        };
+
+        const onMove = (ev) => {
+          const dx = ev.clientX - startX;
+          const dy = ev.clientY - startY;
+          if (dir.includes('e')) {
+            const maxEastW = Math.min(maxW, Math.round(window.innerWidth - origLeft - 12));
+            nextW = Math.max(300, Math.min(maxEastW, Math.round(startW + dx)));
+          }
+          if (dir.includes('w')) {
+            const rightEdge = origLeft + startW;
+            const maxWestW = Math.min(maxW, Math.round(rightEdge - 12));
+            const clampedW = Math.max(300, Math.min(maxWestW, Math.round(startW - dx)));
+            nextLeft = Math.round(rightEdge - clampedW);
+            nextW = clampedW;
+          }
+          if (dir.includes('s')) {
+            nextH = Math.max(185, Math.min(maxH, Math.round(startH + dy)));
+          }
+          if (rafId === null) {
+            rafId = window.requestAnimationFrame(flush);
+          }
+        };
+
+        const cleanup = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', cleanup);
+          window.removeEventListener('blur', cleanup);
+          if (rafId !== null) {
+            window.cancelAnimationFrame(rafId);
+            rafId = null;
+          }
+          activeDragCleanup = null;
+          savedCardSize = { width: nextW, height: nextH };
+          persistCardSize();
+        };
+
+        activeDragCleanup = cleanup;
+        window.addEventListener('mousemove', onMove, { passive: true });
+        window.addEventListener('mouseup', cleanup, { passive: true });
+        window.addEventListener('blur', cleanup, { passive: true });
+      });
+      target.appendChild(handle);
+    });
+  }
+
+  function base64ToUint8Array(b64) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  function unlockAudioContextSync() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!audioCtx || audioCtx.state === 'closed') {
+        audioCtx = new AudioCtx();
+      }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      return audioCtx;
+    } catch {
+      return null;
+    }
+  }
+
+  function showTtsStatusHint(message, isError = false) {
+    if (!ttsHintEl) return;
+    ttsHintEl.textContent = message;
+    ttsHintEl.style.color = isError ? '#dc2626' : '';
+    if (isError) {
+      setTimeout(() => {
+        if (ttsHintEl && ttsHintEl.textContent === message) {
+          ttsHintEl.style.color = '';
+          updateTtsHint();
+        }
+      }, 4500);
+    }
+  }
+
+  function stopAudio() {
+    speechRequestSeq += 1;
+    if (currentSourceNode) {
+      currentSourceNode.onended = null;
+      try {
+        currentSourceNode.stop();
+        currentSourceNode.disconnect();
+      } catch {
+        // ignore
+      }
+      currentSourceNode = null;
+    }
+    if (currentAudio) {
+      currentAudio.onended = null;
+      currentAudio.onerror = null;
+      try {
+        currentAudio.pause();
+      } catch {
+        // ignore
+      }
+      currentAudio = null;
+    }
+    if (currentBlobUrl) {
+      try {
+        URL.revokeObjectURL(currentBlobUrl);
+      } catch {
+        // ignore
+      }
+      currentBlobUrl = null;
+    }
+    if (activeOffscreenPlaybackId) {
+      activeOffscreenPlaybackId = null;
+      safeSendMessage({ type: 'LUMINA_STOP_OFFSCREEN_AUDIO' });
+    }
+    activeUtterances = [];
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    if (sourceSpeakBtn) {
+      sourceSpeakBtn.classList.remove('active');
+      sourceSpeakBtn.replaceChildren(createSvg(ICONS.speaker, 15));
+    }
+    if (targetSpeakBtn) {
+      targetSpeakBtn.classList.remove('active');
+      targetSpeakBtn.replaceChildren(createSvg(ICONS.speaker, 15));
+    }
+    activeAudioRole = null;
+  }
+
+  async function playViaWebAudio(audioContent, reqId) {
+    const ctx = unlockAudioContextSync();
+    if (!ctx) throw new Error('Web Audio API 不可用');
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    if (ctx.state !== 'running') {
+      throw new Error('页面音频上下文被暂停');
+    }
+    const bytes = base64ToUint8Array(audioContent);
+    const decoded = await ctx.decodeAudioData(bytes.buffer.slice(0));
+    if (reqId !== speechRequestSeq) return;
+    const source = ctx.createBufferSource();
+    source.buffer = decoded;
+    source.connect(ctx.destination);
+    currentSourceNode = source;
+    source.onended = () => {
+      if (currentSourceNode === source) {
+        stopAudio();
+      }
+    };
+    source.start(0);
+  }
+
+  async function playViaOffscreen(audioContent, mimeType, reqId) {
+    const playbackId = `lumina-${Date.now()}-${reqId}`;
+    return new Promise((resolve, reject) => {
+      safeSendMessage(
+        {
+          type: 'LUMINA_PLAY_OFFSCREEN_AUDIO',
+          payload: { audioContent, mimeType, playbackId }
+        },
+        (res) => {
+          if (reqId !== speechRequestSeq) {
+            safeSendMessage({ type: 'LUMINA_STOP_OFFSCREEN_AUDIO' });
+            resolve();
+            return;
+          }
+          if (!res?.ok) {
+            reject(new Error(res?.error || 'Offscreen 播放失败'));
+            return;
+          }
+          activeOffscreenPlaybackId = playbackId;
+          resolve();
+        }
+      );
+    });
+  }
+
+  async function playViaBlobAudio(audioContent, mimeType, reqId) {
+    const safeMime = mimeType === 'audio/mp3' ? 'audio/mpeg' : (mimeType || 'audio/mpeg');
+    const bytes = base64ToUint8Array(audioContent);
+    const blob = new Blob([bytes], { type: safeMime });
+    const blobUrl = URL.createObjectURL(blob);
+    if (reqId !== speechRequestSeq) {
+      URL.revokeObjectURL(blobUrl);
+      return;
+    }
+    const audio = new Audio(blobUrl);
+    currentAudio = audio;
+    currentBlobUrl = blobUrl;
+    audio.onended = () => stopAudio();
+    audio.onerror = () => stopAudio();
+    await audio.play();
+  }
+
+  async function playSynthesizedAudio(audioContent, mimeType, reqId) {
+    // Layer 1: Chrome MV3 Offscreen Document (runs in extension origin — 100% immune to host webpage CSP & autoplay policies)
+    try {
+      await playViaOffscreen(audioContent, mimeType, reqId);
+      return;
+    } catch {
+      if (reqId !== speechRequestSeq) return;
+    }
+
+    // Layer 2: Gesture-unlocked Web Audio API (decodes ArrayBuffer in memory — also immune to CSP media-src)
+    try {
+      await playViaWebAudio(audioContent, reqId);
+      return;
+    } catch {
+      if (reqId !== speechRequestSeq) return;
+    }
+
+    // Layer 3: Standard Blob Audio fallback
+    await playViaBlobAudio(audioContent, mimeType, reqId);
+  }
+
+  function speakWithSystemTts(text, lang, meta, reqId) {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      stopAudio();
+      showTtsStatusHint('当前浏览器不支持系统自带语音朗读', true);
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+    const voices = window.speechSynthesis.getVoices();
+    const pickVoice = (prefix) =>
+      voices.find(
+        (v) =>
+          v.lang.toLowerCase().startsWith(prefix) &&
+          /natural|enhanced|google|samantha|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i.test(v.name)
+      ) || voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+
+    const fallbackLang = (meta?.lang || lang || (/[\u4e00-\u9fff]/.test(text) ? 'zh-CN' : 'en-US'));
+    const queue =
+      Array.isArray(meta?.segments) && meta.segments.length > 0
+        ? meta.segments
+        : [{ lang: fallbackLang, text: meta?.normalizedText || text }];
+    const rate = Math.min(1.6, Math.max(0.65, Number(meta?.speakingRate || 1.0)));
+
+    activeUtterances = [];
+    queue.forEach((seg, idx) => {
+      const utter = new SpeechSynthesisUtterance(seg.text);
+      const targetLang = seg.lang && seg.lang.startsWith('zh') ? 'zh-CN' : 'en-US';
+      const prefix = targetLang.startsWith('zh') ? 'zh' : 'en';
+      utter.lang = targetLang;
+      utter.rate = rate;
+      const preferred = pickVoice(prefix);
+      if (preferred) utter.voice = preferred;
+      utter.onend = () => {
+        activeUtterances = activeUtterances.filter((u) => u !== utter);
+        if (idx === queue.length - 1 && reqId === speechRequestSeq) stopAudio();
+      };
+      utter.onerror = () => {
+        activeUtterances = activeUtterances.filter((u) => u !== utter);
+        if (reqId === speechRequestSeq) stopAudio();
+      };
+      activeUtterances.push(utter);
+      window.speechSynthesis.speak(utter);
+    });
+  }
+
+  async function speakText(role) {
+    const text = role === 'source' ? currentState.sourceText : currentState.translatedText;
+    const lang = role === 'source' ? currentState.sourceLang : currentState.targetLang;
+    if (!text) return;
+
+    if (activeAudioRole === role) {
+      stopAudio();
+      return;
+    }
+
+    stopAudio();
+    // Unlock Web Audio synchronously inside user click gesture so fallback Layer 2 is always armed
+    unlockAudioContextSync();
+    const reqId = speechRequestSeq;
+    const btn = role === 'source' ? sourceSpeakBtn : targetSpeakBtn;
+    activeAudioRole = role;
+    btn.classList.add('active');
+    btn.replaceChildren(createSvg(ICONS.stop, 13));
+
+    safeSendMessage(
+      { type: 'LUMINA_TTS', payload: { text, lang } },
+      async (response) => {
+        if (reqId !== speechRequestSeq) return;
+        if (!response?.ok) {
+          if (response?.contextInvalidated) {
+            stopAudio();
+            showInlineError(response.error || 'Lumina 插件已更新，请刷新当前网页（F5）后继续使用。', true);
+            return;
+          }
+          speakWithSystemTts(text, lang, null, reqId);
+          showTtsStatusHint('云端语音暂不可用，已降级为系统语音', false);
+          return;
+        }
+        if (response.data?.fallbackToSystemTts || !response.data?.audioContent) {
+          speakWithSystemTts(text, lang, response.data, reqId);
+          return;
+        }
+        try {
+          await playSynthesizedAudio(response.data.audioContent, response.data.mimeType, reqId);
+        } catch {
+          speakWithSystemTts(text, lang, null, reqId);
+        }
+      }
+    );
+  }
+
+  function showInlineError(message, showReloadAction = false) {
+    if (!targetContainerEl) return;
+    const wrap = document.createElement('div');
+    const err = document.createElement('div');
+    err.className = 'lumina-error';
+    err.textContent = message;
+    wrap.appendChild(err);
+    if (showReloadAction) {
+      const reloadBtn = document.createElement('button');
+      reloadBtn.className = 'lumina-reload-btn';
+      reloadBtn.textContent = '刷新当前页面';
+      reloadBtn.addEventListener('click', () => window.location.reload());
+      wrap.appendChild(reloadBtn);
+    }
+    targetContainerEl.replaceChildren(wrap);
+  }
+
+  function showLoadingSkeleton() {
+    const wrap = document.createElement('div');
+    wrap.style.display = 'flex';
+    wrap.style.flexDirection = 'column';
+    wrap.style.gap = '8px';
+    const line1 = document.createElement('div');
+    line1.className = 'lumina-skeleton';
+    line1.style.width = '92%';
+    const line2 = document.createElement('div');
+    line2.className = 'lumina-skeleton';
+    line2.style.width = '68%';
+    wrap.append(line1, line2);
+    targetContainerEl.replaceChildren(wrap);
+  }
+
+  function runTranslation(text, providerOverride, targetLangOverride) {
+    const reqSeq = ++translateRequestSeq;
+    currentState.sourceText = text;
+    currentState.translatedText = '';
+    if (providerOverride) {
+      settings.provider = providerOverride;
+      settingsLoaded = true;
+    }
+    const resolvedProvider = providerOverride || (settingsLoaded ? settings.provider : undefined);
+    currentState.provider = resolvedProvider || settings.provider || 'deepseek';
+    const desiredTarget = targetLangOverride || (settingsLoaded ? settings.targetLang : undefined);
+    sourceTextEl.textContent = text;
+    updateProviderButtons();
+    showLoadingSkeleton();
+    stopAudio();
+
+    const payload = {
+      text,
+      style: settings.style
+    };
+    if (resolvedProvider) payload.provider = resolvedProvider;
+    if (desiredTarget) payload.targetLang = desiredTarget;
+
+    safeSendMessage(
+      {
+        type: 'LUMINA_TRANSLATE',
+        payload
+      },
+      (response) => {
+        if (reqSeq !== translateRequestSeq) return;
+        if (!response?.ok) {
+          showInlineError(response?.error || '翻译请求失败', Boolean(response?.contextInvalidated));
+          return;
+        }
+        const d = response.data;
+        currentState.translatedText = d.translatedText;
+        currentState.sourceLang = d.sourceLang;
+        currentState.targetLang = d.targetLang;
+        if (d.provider) {
+          currentState.provider = d.provider;
+          settings.provider = d.provider;
+          settingsLoaded = true;
+          updateProviderButtons();
+        }
+        langMetaEl.textContent = `${d.sourceLang.startsWith('zh') ? '中文' : d.sourceLang.split('-')[0].toUpperCase()} ⇄ ${d.targetLang.startsWith('zh') ? '中文' : d.targetLang.split('-')[0].toUpperCase()}`;
+        targetContainerEl.textContent = d.translatedText;
+      }
+    );
+  }
+
+  function clampPosition(x, y, width, height) {
+    const left = Math.max(12, Math.min(window.innerWidth - width - 12, x));
+    const preferBelow = y + height + 16 < window.innerHeight;
+    const top = preferBelow ? Math.max(12, y + 10) : Math.max(12, y - height - 14);
+    return { left, top };
+  }
+
+  function showTrigger(rect) {
+    ensureUI();
+    const { left, top } = clampPosition(rect.right + 6, rect.bottom, 36, 36);
+    triggerBtn.style.left = `${left}px`;
+    triggerBtn.style.top = `${top}px`;
+    triggerBtn.classList.add('visible');
+  }
+
+  function hideTrigger() {
+    if (triggerBtn) triggerBtn.classList.remove('visible');
+  }
+
+  function openCardAtRect(rect, text) {
+    ensureUI();
+    applySavedCardSize();
+    const cardW = Math.min(savedCardSize.width || 376, window.innerWidth - 24);
+    const cardH = savedCardSize.height || 240;
+    const anchorRect = rect || { left: window.innerWidth / 2 - cardW / 2, bottom: 120, top: 100 };
+    const { left, top } = clampPosition(anchorRect.left, anchorRect.bottom, cardW, cardH);
+    cardEl.style.left = `${left}px`;
+    cardEl.style.top = `${top}px`;
+    cardEl.classList.add('visible');
+    runTranslation(text);
+  }
+
+  function hideCard(force = false) {
+    if (isPinned && !force) return;
+    if (cardEl) cardEl.classList.remove('visible');
+    stopAudio();
+  }
+
+  const handleMouseUp = (e) => {
+    if (hostEl && hostEl.contains(e.target)) return;
+    const altKey = e.altKey;
+    if (mouseUpTimer !== null) {
+      clearTimeout(mouseUpTimer);
+      mouseUpTimer = null;
+    }
+    mouseUpTimer = setTimeout(() => {
+      mouseUpTimer = null;
+      const sel = window.getSelection();
+      const text = sel ? sel.toString().trim() : '';
+      if (!text || text.length < 1) {
+        hideTrigger();
+        return;
+      }
+      if (settings.triggerMode === 'alt' && !altKey) {
+        hideTrigger();
+        return;
+      }
+      const range = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+      if (!range) return;
+      const rect = range.getBoundingClientRect();
+      if (!rect || (rect.width === 0 && rect.height === 0)) return;
+
+      lastSelectionText = text;
+      lastRect = rect;
+      if (settings.triggerMode === 'instant') {
+        hideTrigger();
+        openCardAtRect(rect, text);
+      } else {
+        showTrigger(rect);
+      }
+    }, 15);
+  };
+
+  const handleMouseDown = (e) => {
+    if (hostEl && hostEl.contains(e.target)) return;
+    hideTrigger();
+    hideCard(false);
+  };
+
+  const handleKeyDown = (e) => {
+    if (e.key === 'Escape') {
+      hideTrigger();
+      hideCard(true);
+    }
+  };
+
+  const handleRuntimeMessage = (message) => {
+    if (message?.type === 'LUMINA_TRIGGER_SELECTION' && message.text) {
+      openCardAtRect(lastRect, message.text.trim());
+    }
+    if (message?.type === 'LUMINA_COMMAND_TRANSLATE') {
+      const text = window.getSelection()?.toString().trim();
+      if (text) openCardAtRect(lastRect, text);
+    }
+    if (message?.type === 'LUMINA_OFFSCREEN_AUDIO_ENDED') {
+      if (activeOffscreenPlaybackId && message.playbackId === activeOffscreenPlaybackId) {
+        activeOffscreenPlaybackId = null;
+        stopAudio();
+      }
+    }
+  };
+
+  document.addEventListener('mouseup', handleMouseUp);
+  document.addEventListener('mousedown', handleMouseDown);
+  document.addEventListener('keydown', handleKeyDown);
+  try {
+    chrome.runtime.onMessage.addListener(handleRuntimeMessage);
+  } catch {
+    // ignore
+  }
+
+  let docBannerHost = null;
+
+  function maybeMountDocumentReaderBadge() {
+    const contentType = String(document.contentType || '').toLowerCase();
+    const pathname = String(window.location.pathname || '').toLowerCase();
+    const isPdf = contentType === 'application/pdf' || pathname.endsWith('.pdf');
+    const isTxt = contentType === 'text/plain' || pathname.endsWith('.txt') || pathname.endsWith('.md');
+    if (!isPdf && !isTxt) return;
+
+    docBannerHost = document.createElement('div');
+    docBannerHost.id = 'lumina-doc-reader-badge';
+    docBannerHost.style.cssText = 'position:fixed;right:20px;bottom:22px;z-index:2147483646;';
+    const shadow = docBannerHost.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = `
+      .wrap {
+        display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px 6px 13px;
+        border-radius: 16px;
+        background: linear-gradient(155deg, rgba(255,255,255,0.88), rgba(242,248,255,0.78));
+        backdrop-filter: blur(32px) saturate(215%);
+        -webkit-backdrop-filter: blur(32px) saturate(215%);
+        border: 1px solid rgba(255,255,255,0.92);
+        box-shadow: inset 0 1px 0 rgba(255,255,255,0.95), 0 14px 34px -10px rgba(15,23,42,0.28);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+        color: #0f172a; font-size: 12.5px; font-weight: 600;
+      }
+      @media (prefers-color-scheme: dark) {
+        .wrap {
+          background: linear-gradient(155deg, rgba(30,37,52,0.88), rgba(18,23,34,0.82));
+          border-color: rgba(255,255,255,0.18); color: #f8fafc;
+          box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), 0 16px 36px -10px rgba(0,0,0,0.7);
+        }
+      }
+      button {
+        border: none; background: transparent; color: inherit; font: inherit;
+        cursor: pointer; display: inline-flex; align-items: center; gap: 6px; padding: 2px 4px;
+      }
+      .launch:hover { color: #0071e3; }
+      @media (prefers-color-scheme: dark) { .launch:hover { color: #4ea5ff; } }
+      .close {
+        width: 22px; height: 22px; border-radius: 8px; justify-content: center;
+        opacity: 0.55; font-size: 13px;
+      }
+      .close:hover { opacity: 1; background: rgba(128,128,128,0.16); }
+    `;
+    const wrap = document.createElement('div');
+    wrap.className = 'wrap';
+
+    const launchBtn = document.createElement('button');
+    launchBtn.className = 'launch';
+    launchBtn.type = 'button';
+    launchBtn.textContent = '✦ 用 Lumina 双语对照阅读';
+    launchBtn.addEventListener('click', () => {
+      safeSendMessage({
+        type: 'LUMINA_OPEN_READER',
+        payload: { sourceUrl: window.location.href }
+      });
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'close';
+    closeBtn.type = 'button';
+    closeBtn.textContent = '×';
+    closeBtn.title = '隐藏提示';
+    closeBtn.addEventListener('click', () => {
+      docBannerHost?.remove();
+      docBannerHost = null;
+    });
+
+    wrap.appendChild(launchBtn);
+    wrap.appendChild(closeBtn);
+    shadow.appendChild(style);
+    shadow.appendChild(wrap);
+    (document.body || document.documentElement).appendChild(docBannerHost);
+  }
+
+  window.__LUMINA_CLEANUP__ = () => {
+    if (mouseUpTimer !== null) {
+      clearTimeout(mouseUpTimer);
+      mouseUpTimer = null;
+    }
+    if (activeDragCleanup) {
+      activeDragCleanup();
+    }
+    translateRequestSeq += 1;
+    stopAudio();
+    if (audioCtx && audioCtx.state !== 'closed') {
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
+    document.removeEventListener('mouseup', handleMouseUp);
+    document.removeEventListener('mousedown', handleMouseDown);
+    document.removeEventListener('keydown', handleKeyDown);
+    try {
+      chrome.storage.onChanged.removeListener(handleStorageChange);
+      chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
+    } catch {
+      // ignore
+    }
+    if (hostEl) {
+      hostEl.remove();
+      hostEl = null;
+    }
+    if (docBannerHost) {
+      docBannerHost.remove();
+      docBannerHost = null;
+    }
+  };
+
+  loadSettings();
+  maybeMountDocumentReaderBadge();
+})();
