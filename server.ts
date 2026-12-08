@@ -34,6 +34,7 @@ const ALLOWED_EXTENSION_FILES = [
   'options.html',
   'options.js',
   'README.md',
+  'GEMINI_VIDEO_PROMPT.md',
 ] as const;
 
 const VENDOR_BUNDLE_SOURCES: ReadonlyArray<{ zipPath: string; diskPath: string }> = [
