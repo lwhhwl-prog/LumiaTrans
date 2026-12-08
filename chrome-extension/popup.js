@@ -17,7 +17,9 @@ const PROVIDER_NAMES = {
   gemini: 'Gemini',
   deepseek: 'DeepSeek',
   qwen: 'Qwen',
-  youdao: '有道翻译'
+  youdao: '有道翻译',
+  bing: '必应翻译',
+  google: 'Google 翻译'
 };
 
 function updateYoudaoDictLink() {
@@ -77,6 +79,9 @@ function runQuickTranslate() {
       lastResult = response.data;
       resultText.textContent = response.data.translatedText;
       resultBox.classList.add('visible');
+      if (response.data?.fallbackNotice) {
+        statusMsg.textContent = response.data.fallbackNotice;
+      }
     }
   );
 }

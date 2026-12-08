@@ -38,9 +38,11 @@ interface ModelTestState {
 
 const PROVIDER_TABS: Array<{ id: ProviderId; label: string }> = [
   { id: 'deepseek', label: 'DeepSeek' },
+  { id: 'youdao', label: '有道翻译' },
+  { id: 'bing', label: '必应 · 免费' },
+  { id: 'google', label: 'Google · 免费' },
   { id: 'gemini', label: 'Google Gemini' },
   { id: 'qwen', label: 'Alibaba Qwen' },
-  { id: 'youdao', label: '有道翻译' },
 ];
 
 const TTS_ENGINE_TABS: Array<{ id: TtsEngineId; label: string }> = [
@@ -74,7 +76,11 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
         ? config.deepseekModel
         : config.provider === 'qwen'
           ? config.qwenModel
-          : config.youdaoDomain;
+          : config.provider === 'bing'
+            ? 'edge-bing-free'
+            : config.provider === 'google'
+              ? 'google-gtx-free'
+              : config.youdaoDomain;
 
   const activeEndpointValue =
     config.provider === 'gemini'
@@ -83,14 +89,18 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
         ? config.deepseekEndpoint
         : config.provider === 'qwen'
           ? config.qwenEndpoint
-          : config.youdaoEndpoint;
+          : config.provider === 'bing'
+            ? DEFAULT_ENDPOINTS.bing
+            : config.provider === 'google'
+              ? DEFAULT_ENDPOINTS.google
+              : config.youdaoEndpoint;
 
   const setActiveModel = useCallback(
     (value: string) => {
       if (config.provider === 'gemini') onChange({ geminiModel: value });
       else if (config.provider === 'deepseek') onChange({ deepseekModel: value });
       else if (config.provider === 'qwen') onChange({ qwenModel: value });
-      else onChange({ youdaoDomain: value });
+      else if (config.provider === 'youdao') onChange({ youdaoDomain: value });
     },
     [config.provider, onChange],
   );
@@ -100,7 +110,7 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
       if (config.provider === 'gemini') onChange({ geminiEndpoint: value });
       else if (config.provider === 'deepseek') onChange({ deepseekEndpoint: value });
       else if (config.provider === 'qwen') onChange({ qwenEndpoint: value });
-      else onChange({ youdaoEndpoint: value });
+      else if (config.provider === 'youdao') onChange({ youdaoEndpoint: value });
     },
     [config.provider, onChange],
   );
@@ -119,6 +129,7 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
     [config.geminiTtsModel],
   );
   const endpointPresets = ENDPOINT_PRESETS[config.provider];
+  const isFreeEngine = config.provider === 'bing' || config.provider === 'google';
   const isYoudao = config.provider === 'youdao';
   const isDeepSeek = config.provider === 'deepseek';
   const isQwen = config.provider === 'qwen';
@@ -149,7 +160,7 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
       }
       setTestState({
         status: 'ok',
-        message: `已连通（${data.model}）`,
+        message: data.fallbackNotice ? `${data.fallbackNotice}（${data.model}）` : `已连通（${data.model}）`,
         latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : undefined,
         sampleOutput: data.sampleOutput,
       });
@@ -208,12 +219,12 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
                     01. 翻译模型与接口配置
                   </h3>
                   <span className="text-xs text-slate-500 dark:text-slate-400">
-                    Gemini · DeepSeek · Qwen · 有道
+                    DeepSeek · 有道 · 必应 · Google · Gemini · Qwen
                   </span>
                 </div>
 
                 <div
-                  className="liquid-segment grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-xl"
+                  className="liquid-segment grid grid-cols-2 sm:grid-cols-3 gap-1 p-1 rounded-xl"
                   role="tablist"
                   aria-label="选择翻译引擎"
                 >
@@ -235,8 +246,29 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
                   ))}
                 </div>
 
-                {/* Preset Dropdown + Manual Model Input + Endpoint URL */}
+                {/* Free Zero-Key Engine Summary OR Preset/Manual Model Configuration */}
                 <div className="space-y-4 pt-1">
+                  {isFreeEngine ? (
+                    <div className="liquid-well rounded-2xl p-4 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                          {config.provider === 'bing' ? '微软必应翻译（免费免 Key）' : 'Google 翻译（免费免 Key）'}
+                        </span>
+                        <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          开箱即用 · 无需密钥
+                        </span>
+                      </div>
+                      <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                        {config.provider === 'bing'
+                          ? '采用微软 Edge 官方免费翻译通道，国内网络直连极速稳定，原生支持双语文档批量整段对齐翻译；已默认固定在划词浮窗底部快捷栏。'
+                          : '采用 Google 免费神经机器翻译接口，语感自然流畅；若国内环境无法直连或超过 4.5 秒无响应，系统将自动静默切换为必应翻译并在角落轻量提示。'}
+                      </p>
+                      <p className="text-[11.5px] text-slate-500 dark:text-slate-400">
+                        划词浮窗底部默认固定「DeepSeek · 有道 · 必应」，点击第 4 格「更多 ▾」或按数字键 1–6 可 0ms 秒切全部引擎。
+                      </p>
+                    </div>
+                  ) : (
+                    <>
                   <label className="block space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
@@ -382,6 +414,8 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
                       已选择千问专用机器翻译模型（<code className="font-mono">{activeModelValue}</code>），调用时将自动启用官方 <code className="font-mono">translation_options</code> 专用翻译协议。
                     </div>
                   )}
+                    </>
+                  )}
 
                   {/* Connectivity Test Row */}
                   <div className="pt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-900/[0.06] dark:border-white/[0.08]">
@@ -412,11 +446,13 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
                       )}
                       {testState.status === 'idle' && (
                         <span className="text-slate-500 dark:text-slate-400">
-                          {capabilities && capabilities[config.provider]
-                            ? '服务端密钥已就绪，点击右侧立即探测连通性'
-                            : isYoudao
-                              ? '有道翻译需配置「应用 ID」与「应用密钥」（插件本机设置页可直填）'
-                              : '导出 Chrome 插件后可在本机设置页填入该引擎 API Key 与自定义 URL'}
+                          {isFreeEngine
+                            ? '免配置免费通道已就绪，点击右侧可立即实测翻译延迟'
+                            : capabilities && capabilities[config.provider]
+                              ? '服务端密钥已就绪，点击右侧立即探测连通性'
+                              : isYoudao
+                                ? '有道翻译需配置「应用 ID」与「应用密钥」（插件本机设置页可直填）'
+                                : '导出 Chrome 插件后可在本机设置页填入该引擎 API Key 与自定义 URL'}
                         </span>
                       )}
                     </div>

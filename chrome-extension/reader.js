@@ -488,6 +488,9 @@ async function translateParagraph(para, runCacheKey) {
         showBanner(res?.error || '段落翻译失败，请检查模型 API Key 配置。');
         return;
       }
+      if (res.data?.fallbackNotice) {
+        showBanner(res.data.fallbackNotice);
+      }
       const incoming = res.data?.results || {};
       for (const [sid, tText] of Object.entries(incoming)) {
         translations[sid] = tText;

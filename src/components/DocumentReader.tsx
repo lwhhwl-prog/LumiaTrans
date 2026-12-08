@@ -76,6 +76,8 @@ const PROVIDER_LABELS: Record<ProviderId, string> = {
   gemini: 'Gemini',
   qwen: 'Qwen',
   youdao: '有道翻译',
+  bing: '必应翻译',
+  google: 'Google 翻译',
 };
 
 function renderHighlightedText(text: string, spotlight: string): React.ReactNode {
@@ -841,6 +843,8 @@ export const DocumentReader = React.memo(function DocumentReader({
     if (config.provider === 'gemini') return config.geminiModel;
     if (config.provider === 'deepseek') return config.deepseekModel;
     if (config.provider === 'qwen') return config.qwenModel;
+    if (config.provider === 'bing') return 'edge-bing-free';
+    if (config.provider === 'google') return 'google-gtx-free';
     return config.youdaoDomain;
   }, [config.deepseekModel, config.geminiModel, config.provider, config.qwenModel, config.youdaoDomain]);
 
@@ -848,6 +852,8 @@ export const DocumentReader = React.memo(function DocumentReader({
     if (config.provider === 'gemini') return config.geminiEndpoint;
     if (config.provider === 'deepseek') return config.deepseekEndpoint;
     if (config.provider === 'qwen') return config.qwenEndpoint;
+    if (config.provider === 'bing') return 'https://api-edge.cognitive.microsofttranslator.com';
+    if (config.provider === 'google') return 'https://translate.googleapis.com';
     return config.youdaoEndpoint;
   }, [config.deepseekEndpoint, config.geminiEndpoint, config.provider, config.qwenEndpoint, config.youdaoEndpoint]);
 
@@ -1014,9 +1020,11 @@ export const DocumentReader = React.memo(function DocumentReader({
             setBatchError(data.error || '段落翻译失败，请检查模型配置');
             return;
           }
-          if (data.autoFallback) {
+          if (data.fallbackNotice) {
+            setAutoFallbackNote(data.fallbackNotice);
+          } else if (data.autoFallback) {
             setAutoFallbackNote(
-              `网页预览未配置 ${PROVIDER_LABELS[data.autoFallback as ProviderId] || data.autoFallback} 密钥，已自动使用 Gemini 实时演示（导出 Chrome 插件后将直连你自己的密钥）。`,
+              `网页预览未配置 ${PROVIDER_LABELS[data.autoFallback as ProviderId] || data.autoFallback} 密钥，已自动使用 Gemini 实时演示（也可直接切换免 Key 的必应/Google 翻译）。`,
             );
           }
           const incoming = (data.results || {}) as Record<string, string>;
@@ -1552,23 +1560,25 @@ export const DocumentReader = React.memo(function DocumentReader({
                     {config.targetLang.startsWith('zh') ? '英译中' : '中译英'}
                   </button>
 
-                  {/* Provider Switch */}
-                  <div className="liquid-segment p-0.5 rounded-xl inline-flex items-center text-[11.5px]">
-                    {(['deepseek', 'gemini', 'qwen', 'youdao'] as ProviderId[]).map((p) => (
-                      <button
-                        key={p}
-                        type="button"
-                        onClick={() => onConfigChange({ provider: p })}
-                        className={`px-2.5 py-1 rounded-[9px] font-medium transition-all cursor-pointer whitespace-nowrap ${
-                          config.provider === p
-                            ? 'liquid-segment-active text-slate-950 dark:text-white'
-                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                        }`}
-                      >
-                        {PROVIDER_LABELS[p]}
-                      </button>
-                    ))}
-                  </div>
+                  {/* Grouped Provider Selector (Compact, zero-overflow for 6 engines) */}
+                  <select
+                    value={config.provider}
+                    onChange={(e) => onConfigChange({ provider: e.target.value as ProviderId })}
+                    aria-label="选择文档翻译引擎"
+                    title="切换文档翻译引擎"
+                    className="liquid-input px-2.5 py-1.5 rounded-xl text-xs font-medium text-slate-800 dark:text-slate-100 cursor-pointer"
+                  >
+                    <optgroup label="免配置免费（免 Key）">
+                      <option value="bing" className="bg-white dark:bg-slate-900">必应翻译（免费）</option>
+                      <option value="google" className="bg-white dark:bg-slate-900">Google 翻译（免费）</option>
+                    </optgroup>
+                    <optgroup label="AI 大模型与词典">
+                      <option value="deepseek" className="bg-white dark:bg-slate-900">DeepSeek</option>
+                      <option value="youdao" className="bg-white dark:bg-slate-900">有道翻译</option>
+                      <option value="gemini" className="bg-white dark:bg-slate-900">Gemini</option>
+                      <option value="qwen" className="bg-white dark:bg-slate-900">通义千问 Qwen</option>
+                    </optgroup>
+                  </select>
 
                   {/* Translate All / Pause */}
                   <button

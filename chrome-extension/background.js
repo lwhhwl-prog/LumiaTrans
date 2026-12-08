@@ -379,6 +379,250 @@ async function translateWithOpenAICompat(providerId, providerName, apiKey, endpo
   return translated;
 }
 
+const GOOGLE_FREE_TIMEOUT_MS = 4500;
+const GOOGLE_FALLBACK_NOTICE = 'Google 暂不可达，已自动切换必应';
+let bingWebSession = null;
+let bingWebSessionPromise = null;
+
+async function fetchBingWebSessionFrom(url) {
+  const res = await fetchWithTimeout(url, { method: 'GET' }, 10000);
+  if (!res.ok) {
+    throw new Error(`必应翻译页面请求失败 (${res.status})`);
+  }
+  const finalUrl = res.url || url;
+  const html = await res.text();
+  const igMatch = /IG:"([A-Za-z0-9]+)"/.exec(html);
+  const iidMatch = /data-iid="([^"]+)"/.exec(html);
+  const apMatch = /var\s+params_AbusePreventionHelper\s*=\s*\[(\d+),"([^"]+)",(\d+)\]/.exec(html);
+  if (!igMatch || !apMatch) {
+    throw new Error('必应翻译令牌解析失败，请稍后重试');
+  }
+  const baseOrigin = new URL(finalUrl).origin;
+  const durationMs = Number(apMatch[3]) || 3_600_000;
+  return {
+    baseOrigin,
+    ig: igMatch[1],
+    iid: iidMatch?.[1] || 'translator.5028',
+    key: apMatch[1],
+    token: apMatch[2],
+    expiresAt: Date.now() + Math.max(120_000, durationMs),
+    count: 0
+  };
+}
+
+async function getBingWebSession(forceRefresh = false) {
+  if (!forceRefresh && bingWebSession && Date.now() < bingWebSession.expiresAt - 60_000) {
+    return bingWebSession;
+  }
+  if (!forceRefresh && bingWebSessionPromise) {
+    return bingWebSessionPromise;
+  }
+  const task = (async () => {
+    try {
+      const s = await fetchBingWebSessionFrom('https://www.bing.com/translator');
+      bingWebSession = s;
+      return s;
+    } catch {
+      const s = await fetchBingWebSessionFrom('https://cn.bing.com/translator');
+      bingWebSession = s;
+      return s;
+    }
+  })();
+  bingWebSessionPromise = task;
+  try {
+    return await task;
+  } finally {
+    if (bingWebSessionPromise === task) bingWebSessionPromise = null;
+  }
+}
+
+async function translateWithBing(text, targetLang) {
+  const toCode = String(targetLang || 'zh-CN').startsWith('zh') ? 'zh-Hans' : 'en';
+
+  const requestOnce = async (forceRefresh) => {
+    const session = await getBingWebSession(forceRefresh);
+    session.count += 1;
+    const url = `${session.baseOrigin}/ttranslatev3?isVertical=1&IG=${encodeURIComponent(session.ig)}&IID=${encodeURIComponent(`${session.iid}.${session.count}`)}`;
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
+        },
+        body: new URLSearchParams({
+          fromLang: 'auto-detect',
+          text,
+          to: toCode,
+          token: session.token,
+          key: session.key,
+          tryFetchingGenderDebiasedTranslations: 'true'
+        })
+      },
+      12000
+    );
+    if (!res.ok) {
+      return { ok: false, errMsg: `必应翻译请求失败 (${res.status})` };
+    }
+    const raw = await res.json();
+    if (Array.isArray(raw)) {
+      const tr = raw[0]?.translations?.[0]?.text;
+      if (typeof tr === 'string' && tr.trim()) {
+        return { ok: true, translated: tr.trim() };
+      }
+    }
+    const statusCode = typeof raw?.statusCode === 'number' ? raw.statusCode : 0;
+    return {
+      ok: false,
+      errMsg: statusCode ? `必应翻译返回状态 ${statusCode}` : '必应翻译未返回有效译文'
+    };
+  };
+
+  let res = await requestOnce(false);
+  if (!res.ok) {
+    res = await requestOnce(true);
+  }
+  if (!res.ok || !res.translated) {
+    throw new Error(res.errMsg || '必应翻译请求失败');
+  }
+  return res.translated;
+}
+
+async function translateWithBingBatch(texts, targetLang) {
+  if (!Array.isArray(texts) || texts.length === 0) return [];
+  await getBingWebSession(false);
+  const out = new Array(texts.length);
+  const concurrency = Math.min(4, texts.length);
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < texts.length) {
+      const idx = cursor++;
+      out[idx] = await translateWithBing(texts[idx], targetLang);
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return out;
+}
+
+async function translateWithGoogleFree(text, targetLang) {
+  const tl = String(targetLang || 'zh-CN').startsWith('zh') ? 'zh-CN' : 'en';
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(tl)}&dt=t`;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
+      },
+      body: new URLSearchParams({ q: text })
+    },
+    GOOGLE_FREE_TIMEOUT_MS
+  );
+  if (!res.ok) {
+    throw new Error(`Google 翻译请求失败 (${res.status})`);
+  }
+  const data = await res.json();
+  if (!Array.isArray(data) || !Array.isArray(data[0])) {
+    throw new Error('Google 翻译返回数据结构异常');
+  }
+  const translated = data[0]
+    .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+    .join('')
+    .trim();
+  if (!translated) throw new Error('Google 翻译未返回有效译文');
+  return translated;
+}
+
+async function translateWithGoogleFreeBatch(texts, targetLang) {
+  return Promise.all(texts.map((t) => translateWithGoogleFree(t, targetLang)));
+}
+
+async function explainWithFreeDictionary(selectedText, side, pairedSentenceText) {
+  const srcLang = detectLanguageCode(selectedText);
+  const tl = srcLang.startsWith('zh') ? 'en' : 'zh-CN';
+  let translated = '';
+  let phonetic = '';
+  let partOfSpeech = '';
+  let nuance = '';
+  let usedProvider = 'google';
+
+  try {
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(tl)}&dt=t&dt=bd&dt=rm`;
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+        body: new URLSearchParams({ q: selectedText })
+      },
+      GOOGLE_FREE_TIMEOUT_MS
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (Array.isArray(data?.[0])) {
+      translated = data[0]
+        .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+        .join('')
+        .trim();
+      const rm = data[0].find((seg) => Array.isArray(seg) && (seg[2] || seg[3]));
+      if (rm) phonetic = String(rm[3] || rm[2] || '').trim();
+    }
+    if (Array.isArray(data?.[1]) && data[1].length > 0) {
+      const posList = [];
+      const synList = [];
+      for (const entry of data[1].slice(0, 3)) {
+        if (typeof entry?.[0] === 'string' && entry[0]) posList.push(entry[0]);
+        if (Array.isArray(entry?.[1])) {
+          synList.push(...entry[1].slice(0, 4).filter((x) => typeof x === 'string'));
+        }
+      }
+      if (posList.length > 0) partOfSpeech = `${posList.join(' / ')} · 免费词典模式`;
+      if (synList.length > 0) nuance = `常见对应义项：${Array.from(new Set(synList)).slice(0, 8).join('、')}`;
+    }
+  } catch {
+    usedProvider = 'bing';
+    translated = await translateWithBing(selectedText, tl);
+    partOfSpeech = '免费词典模式（必应）';
+  }
+
+  let alignedSpan = '';
+  if (translated && pairedSentenceText) {
+    const lowerPair = pairedSentenceText.toLowerCase();
+    const candidates = translated.split(/[,，;；/、]/).map((s) => s.trim()).filter((s) => s.length >= 2);
+    for (const c of candidates) {
+      const idx = lowerPair.indexOf(c.toLowerCase());
+      if (idx !== -1) {
+        alignedSpan = pairedSentenceText.slice(idx, idx + c.length);
+        break;
+      }
+    }
+  }
+
+  const speakText = alignedSpan && !detectLanguageCode(alignedSpan).startsWith('zh')
+    ? alignedSpan
+    : !srcLang.startsWith('zh')
+      ? selectedText
+      : translated || selectedText;
+
+  return {
+    word: selectedText,
+    alignedSpan: alignedSpan || translated,
+    phonetic,
+    partOfSpeech: partOfSpeech || (usedProvider === 'google' ? '免费词典模式（Google）' : '免费词典模式（必应）'),
+    contextualMeaning: translated
+      ? `基础释义：${translated}。（配置 DeepSeek / Gemini / Qwen 任一密钥后，可解锁结合整句上下文的深度语境精讲与地道例句）`
+      : '未能获取释义，请重试或配置大模型密钥。',
+    nuance: nuance || (side === 'target' ? '已自动尝试在左侧原文中匹配对应词句。' : '已自动尝试在右侧译文中匹配对应词句。'),
+    examples: [],
+    speakText,
+    speakLang: detectLanguageCode(speakText),
+    provider: usedProvider,
+    model: usedProvider === 'google' ? 'gtx-free' : 'edge-free',
+    cached: false
+  };
+}
+
 async function handleTranslate(payload) {
   const settings = await getSettings();
   const provider = payload.provider || settings.provider || 'deepseek';
@@ -395,7 +639,13 @@ async function handleTranslate(payload) {
         ? (settings.models.deepseek || 'deepseek-flash')
         : provider === 'qwen'
           ? (settings.models.qwen || 'qwen3.8-flash')
-          : (settings.models.youdao || 'general');
+          : provider === 'youdao'
+            ? (settings.models.youdao || 'general')
+            : provider === 'bing'
+              ? 'edge-free'
+              : provider === 'google'
+                ? 'gtx-free'
+                : 'general';
   const thinkingTag =
     provider === 'deepseek'
       ? (settings.deepseekThinking || 'disabled')
@@ -417,6 +667,9 @@ async function handleTranslate(payload) {
     const startedAt = Date.now();
     let translatedText = '';
     let usedModel = configuredModel;
+    let actualProvider = provider;
+    let fallbackFrom;
+    let fallbackNotice;
 
     if (provider === 'gemini') {
       const res = await translateWithGemini(
@@ -458,6 +711,20 @@ async function handleTranslate(payload) {
         prompt.srcCode,
         prompt.resolvedTarget
       );
+    } else if (provider === 'bing') {
+      translatedText = await translateWithBing(text, prompt.resolvedTarget);
+      usedModel = 'edge-free';
+    } else if (provider === 'google') {
+      try {
+        translatedText = await translateWithGoogleFree(text, prompt.resolvedTarget);
+        usedModel = 'gtx-free';
+      } catch {
+        translatedText = await translateWithBing(text, prompt.resolvedTarget);
+        actualProvider = 'bing';
+        usedModel = 'edge-free';
+        fallbackFrom = 'google';
+        fallbackNotice = GOOGLE_FALLBACK_NOTICE;
+      }
     } else {
       throw new Error(`不支持的模型引擎：${provider}`);
     }
@@ -466,12 +733,15 @@ async function handleTranslate(payload) {
       translatedText,
       sourceLang: prompt.srcCode,
       targetLang: prompt.resolvedTarget,
-      provider,
+      provider: actualProvider,
       model: usedModel,
       elapsedMs: Date.now() - startedAt,
-      cached: false
+      cached: false,
+      ...(fallbackFrom ? { fallbackFrom, fallbackNotice } : {})
     };
-    translateCache.set(cacheKey, result);
+    if (!fallbackFrom) {
+      translateCache.set(cacheKey, result);
+    }
     return result;
   })();
 
@@ -569,7 +839,13 @@ async function handleTranslateBatch(payload = {}) {
         ? (settings.models.deepseek || 'deepseek-flash')
         : provider === 'qwen'
           ? (settings.models.qwen || 'qwen3.8-flash')
-          : (settings.models.youdao || 'general');
+          : provider === 'youdao'
+            ? (settings.models.youdao || 'general')
+            : provider === 'bing'
+              ? 'edge-free'
+              : provider === 'google'
+                ? 'gtx-free'
+                : 'general';
   const thinkingTag =
     provider === 'deepseek'
       ? (settings.deepseekThinking || 'disabled')
@@ -596,7 +872,53 @@ async function handleTranslateBatch(payload = {}) {
   }
 
   let usedModel = configuredModel;
-  if (provider === 'youdao') {
+  let actualProvider = provider;
+  let fallbackFrom;
+  let fallbackNotice;
+
+  if (provider === 'bing') {
+    const translatedList = await translateWithBingBatch(
+      uncached.map((it) => it.text),
+      targetLang
+    );
+    usedModel = 'edge-free';
+    uncached.forEach((item, idx) => {
+      const t = translatedList[idx] || '';
+      if (t) {
+        results[item.id] = t;
+        const ck = `${provider}|${configuredModel}|${thinkingTag}|${targetLang}|${style}|${item.text}`;
+        translateCache.set(ck, { translatedText: t, sourceLang: detectLanguageCode(item.text), targetLang, provider: 'bing', model: usedModel });
+      }
+    });
+  } else if (provider === 'google') {
+    let translatedList;
+    try {
+      translatedList = await translateWithGoogleFreeBatch(
+        uncached.map((it) => it.text),
+        targetLang
+      );
+      usedModel = 'gtx-free';
+    } catch {
+      translatedList = await translateWithBingBatch(
+        uncached.map((it) => it.text),
+        targetLang
+      );
+      actualProvider = 'bing';
+      usedModel = 'edge-free';
+      fallbackFrom = 'google';
+      fallbackNotice = GOOGLE_FALLBACK_NOTICE;
+    }
+    uncached.forEach((item, idx) => {
+      const t = translatedList[idx] || '';
+      if (t) {
+        results[item.id] = t;
+        if (!fallbackFrom) {
+          const ck = `${provider}|${configuredModel}|${thinkingTag}|${targetLang}|${style}|${item.text}`;
+          translateCache.set(ck, { translatedText: t, sourceLang: detectLanguageCode(item.text), targetLang, provider: actualProvider, model: usedModel });
+        }
+      }
+    });
+  } else if (provider === 'youdao') {
     const out = await Promise.all(
       uncached.map(async (item) => {
         const srcLang = detectLanguageCode(item.text);
@@ -666,10 +988,11 @@ async function handleTranslateBatch(payload = {}) {
 
   return {
     results,
-    provider,
+    provider: actualProvider,
     model: usedModel,
     elapsedMs: Date.now() - startedAt,
-    cachedCount: items.length - uncached.length
+    cachedCount: items.length - uncached.length,
+    ...(fallbackFrom ? { fallbackFrom, fallbackNotice } : {})
   };
 }
 
@@ -683,19 +1006,25 @@ async function handleExplain(payload = {}) {
   const pairedSentenceText = String(payload.pairedSentenceText || '').trim().slice(0, 1200);
 
   let provider = payload.provider || settings.provider || 'deepseek';
-  if (provider === 'youdao') {
+  let useFreeDictionary = false;
+  if (provider === 'youdao' || provider === 'bing' || provider === 'google') {
     if (settings.apiKeys.deepseek) provider = 'deepseek';
     else if (settings.apiKeys.gemini) provider = 'gemini';
     else if (settings.apiKeys.qwen) provider = 'qwen';
-    else throw new Error('语境深度精讲需要配置 DeepSeek、Gemini 或 Qwen 任意一个大模型 API Key。');
+    else useFreeDictionary = true;
   }
 
-  const cacheKey = `${provider}|${side}|${selectedText}|${sentenceText}|${pairedSentenceText}`;
+  const cacheKey = `${useFreeDictionary ? 'free-dict' : provider}|${side}|${selectedText}|${sentenceText}|${pairedSentenceText}`;
   const cached = explainCache.get(cacheKey);
   if (cached) return { ...cached, cached: true };
   if (inFlightExplain.has(cacheKey)) return inFlightExplain.get(cacheKey);
 
   const task = (async () => {
+    if (useFreeDictionary) {
+      const freeRes = await explainWithFreeDictionary(selectedText, side, pairedSentenceText);
+      explainCache.set(cacheKey, freeRes);
+      return freeRes;
+    }
     const prompt = {
       system: [
         '你是一位资深双语语言学与翻译精讲专家。用户正在左右双语对照阅读文档，并在其中一栏划选了一个词或短语。',
@@ -826,6 +1155,27 @@ async function handleTestModel(payload) {
       'zh-CN'
     );
     return { latencyMs: Date.now() - startedAt, model: domain, sampleOutput: out };
+  }
+
+  if (provider === 'bing') {
+    const out = await translateWithBing('Hello', 'zh-CN');
+    return { latencyMs: Date.now() - startedAt, model: 'edge-free', sampleOutput: out };
+  }
+
+  if (provider === 'google') {
+    try {
+      const out = await translateWithGoogleFree('Hello', 'zh-CN');
+      return { latencyMs: Date.now() - startedAt, model: 'gtx-free', sampleOutput: out };
+    } catch {
+      const out = await translateWithBing('Hello', 'zh-CN');
+      return {
+        latencyMs: Date.now() - startedAt,
+        model: 'edge-free',
+        sampleOutput: out,
+        fallbackFrom: 'google',
+        fallbackNotice: GOOGLE_FALLBACK_NOTICE
+      };
+    }
   }
 
   throw new Error(`不支持的模型引擎：${provider}`);

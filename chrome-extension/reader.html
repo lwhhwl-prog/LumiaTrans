@@ -591,11 +591,17 @@
         <input id="fileInput" type="file" accept=".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" style="display:none" />
         <button id="openFileBtn" class="glass-btn" type="button">导入文档</button>
         <button id="swapDirBtn" class="glass-btn" type="button" title="切换翻译方向">英译中</button>
-        <select id="providerSelect" class="select-glass" title="选择翻译模型">
-          <option value="deepseek">DeepSeek</option>
-          <option value="gemini">Gemini</option>
-          <option value="qwen">Qwen</option>
-          <option value="youdao">有道翻译</option>
+        <select id="providerSelect" class="select-glass" title="选择翻译引擎">
+          <optgroup label="免配置免费（免 Key）">
+            <option value="bing">必应翻译（免费）</option>
+            <option value="google">Google 翻译（免费）</option>
+          </optgroup>
+          <optgroup label="AI 大模型与词典">
+            <option value="deepseek">DeepSeek</option>
+            <option value="youdao">有道翻译</option>
+            <option value="gemini">Gemini</option>
+            <option value="qwen">Qwen</option>
+          </optgroup>
         </select>
         <button id="translateAllBtn" class="primary-btn" type="button" style="display:none">翻译全文 (0%)</button>
         <button id="popoutWinBtn" class="glass-btn" type="button" title="分离为可自由移动与调整大小的独立窗口">独立浮窗</button>

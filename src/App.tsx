@@ -135,7 +135,7 @@ function loadSavedConfig(): ExtensionConfig {
       ...DEFAULT_CONFIG,
       ...parsed,
       provider:
-        parsed.provider && ['gemini', 'deepseek', 'qwen', 'youdao'].includes(parsed.provider)
+        parsed.provider && ['gemini', 'deepseek', 'qwen', 'youdao', 'bing', 'google'].includes(parsed.provider)
           ? parsed.provider
           : DEFAULT_CONFIG.provider,
       targetLang: parsed.targetLang === 'en-US' || parsed.targetLang === 'zh-CN' ? parsed.targetLang : DEFAULT_CONFIG.targetLang,
@@ -183,6 +183,7 @@ export default function App() {
   const [translating, setTranslating] = useState(false);
   const [translateError, setTranslateError] = useState<string | null>(null);
   const [missingEnvProvider, setMissingEnvProvider] = useState<ProviderId | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [history, setHistory] = useState<TranslationResult[]>([]);
 
   // Request concurrency guards + 120-entry true-LRU translation cache (0ms repeat hits)
@@ -335,6 +336,8 @@ export default function App() {
       if (provider === 'gemini') return config.geminiModel;
       if (provider === 'deepseek') return config.deepseekModel;
       if (provider === 'qwen') return config.qwenModel;
+      if (provider === 'bing') return 'edge-bing-free';
+      if (provider === 'google') return 'google-gtx-free';
       return config.youdaoDomain;
     },
     [config.geminiModel, config.deepseekModel, config.qwenModel, config.youdaoDomain],
@@ -345,6 +348,8 @@ export default function App() {
       if (provider === 'gemini') return config.geminiEndpoint;
       if (provider === 'deepseek') return config.deepseekEndpoint;
       if (provider === 'qwen') return config.qwenEndpoint;
+      if (provider === 'bing') return DEFAULT_ENDPOINTS.bing;
+      if (provider === 'google') return DEFAULT_ENDPOINTS.google;
       return config.youdaoEndpoint;
     },
     [config.geminiEndpoint, config.deepseekEndpoint, config.qwenEndpoint, config.youdaoEndpoint],
@@ -365,6 +370,7 @@ export default function App() {
       setActivePopoverProvider(chosenProvider);
       setTranslateError(null);
       setMissingEnvProvider(null);
+      setFallbackNotice(null);
       stopAudio();
 
       // O(1) true-LRU cache lookup for instant 0ms repeat translations & provider toggling
@@ -417,32 +423,40 @@ export default function App() {
         const resolvedSourceLang = data.sourceLang || 'en-US';
         const resolvedTargetLang = data.targetLang || desiredTarget;
         const resolvedModel = data.model || model;
+        const resolvedProvider = (data.provider || chosenProvider) as ProviderId;
+        const notice = typeof data.fallbackNotice === 'string' ? data.fallbackNotice : null;
 
-        clientTranslateCache.current.set(cacheKey, {
-          translatedText: data.translatedText,
-          sourceLang: resolvedSourceLang,
-          targetLang: resolvedTargetLang,
-          model: resolvedModel,
-        });
-        if (clientTranslateCache.current.size > MAX_CLIENT_TRANSLATE_CACHE) {
-          const oldest = clientTranslateCache.current.keys().next().value;
-          if (oldest) clientTranslateCache.current.delete(oldest);
+        // Do not poison the Google cache key if it silently fell back to Bing
+        if (!data.fallbackFrom) {
+          clientTranslateCache.current.set(cacheKey, {
+            translatedText: data.translatedText,
+            sourceLang: resolvedSourceLang,
+            targetLang: resolvedTargetLang,
+            model: resolvedModel,
+          });
+          if (clientTranslateCache.current.size > MAX_CLIENT_TRANSLATE_CACHE) {
+            const oldest = clientTranslateCache.current.keys().next().value;
+            if (oldest) clientTranslateCache.current.delete(oldest);
+          }
         }
 
         setTranslatedText(data.translatedText);
         setSourceLang(resolvedSourceLang);
         setTargetLang(resolvedTargetLang);
         setElapsedMs(typeof data.elapsedMs === 'number' ? data.elapsedMs : null);
+        setFallbackNotice(notice);
         setHistory((prev) => [
           {
             sourceText: text,
             translatedText: data.translatedText,
             sourceLang: resolvedSourceLang,
             targetLang: resolvedTargetLang,
-            provider: chosenProvider,
+            provider: resolvedProvider,
             model: resolvedModel,
             elapsedMs: data.elapsedMs || 0,
             timestamp: Date.now(),
+            fallbackFrom: data.fallbackFrom,
+            fallbackNotice: notice || undefined,
           },
           ...prev.filter((item) => item.sourceText !== text).slice(0, 7),
         ]);
@@ -909,7 +923,7 @@ export default function App() {
       <footer className="border-t border-slate-900/[0.06] dark:border-white/[0.08] py-8">
         <div className="mx-auto max-w-[1160px] px-6 lg:px-8 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
           <span>Lumina Translate · Chrome Manifest V3 划词翻译扩展</span>
-          <span>DeepSeek · Gemini · Qwen · 有道翻译 · Google Cloud TTS / Gemini-TTS</span>
+          <span>DeepSeek · 有道 · 必应 · Google · Gemini · Qwen · 双引擎语音</span>
         </div>
       </footer>
 
@@ -927,6 +941,7 @@ export default function App() {
         loading={translating}
         error={translateError}
         missingEnvProvider={missingEnvProvider}
+        fallbackNotice={fallbackNotice}
         pinned={pinned}
         speakingRole={speakingRole}
         loadingAudioRole={loadingAudioRole}

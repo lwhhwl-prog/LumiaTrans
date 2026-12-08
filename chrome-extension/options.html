@@ -324,10 +324,16 @@
         <div class="field">
           <label for="provider">首选翻译引擎</label>
           <select id="provider">
-            <option value="deepseek">DeepSeek（默认 deepseek-flash）</option>
-            <option value="gemini">Google Gemini</option>
-            <option value="qwen">Alibaba Qwen (通义千问)</option>
-            <option value="youdao">有道翻译 (Youdao OpenAPI v3)</option>
+            <optgroup label="AI 大模型与词典">
+              <option value="deepseek">DeepSeek（默认 deepseek-flash）</option>
+              <option value="youdao">有道翻译 (Youdao OpenAPI v3)</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="qwen">Alibaba Qwen (通义千问)</option>
+            </optgroup>
+            <optgroup label="免配置免费引擎（零 Key）">
+              <option value="bing">必应翻译（微软 Edge 免费直连）</option>
+              <option value="google">Google 翻译（免费直连 · 不可达自动切必应）</option>
+            </optgroup>
           </select>
         </div>
         <div class="field">
@@ -362,6 +368,17 @@
             <option value="dark">深空曜石</option>
           </select>
         </div>
+      </div>
+
+      <div class="provider-card" style="margin-top: 14px;">
+        <div class="provider-head">
+          <span class="provider-title">免配置免费翻译引擎（必应 / Google · 零 API Key）</span>
+          <div class="tts-btn-group">
+            <button type="button" id="testBingBtn" class="btn btn-ghost btn-sm">测试必应</button>
+            <button type="button" id="testGoogleBtn" class="btn btn-ghost btn-sm">测试 Google</button>
+          </div>
+        </div>
+        <span id="testMsgFree" class="test-msg">开箱即用：必应翻译支持国内高速直连与双语文档批量翻译；Google 翻译在 4.5s 内不可达时将自动静默切换必应并在卡片角落轻量提示。浮窗底部按 1–6 可随时秒切引擎。</span>
       </div>
     </section>
 

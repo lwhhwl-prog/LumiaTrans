@@ -11,13 +11,17 @@ const LUMINA_DEFAULTS = {
     gemini: 'gemini-3.1-flash-lite',
     deepseek: 'deepseek-flash',
     qwen: 'qwen3.8-flash',
-    youdao: 'general'
+    youdao: 'general',
+    bing: 'edge-free',
+    google: 'gtx-free'
   },
   endpoints: {
     gemini: 'https://generativelanguage.googleapis.com/v1beta',
     deepseek: 'https://api.deepseek.com',
     qwen: 'https://maas.qianwenaiapi.com/compatible-mode/v1',
     youdao: 'https://openapi.youdao.com/api',
+    bing: 'https://www.bing.com/ttranslatev3',
+    google: 'https://translate.googleapis.com/translate_a/single',
     geminiTts: 'https://generativelanguage.googleapis.com/v1beta'
   },
   apiKeys: {

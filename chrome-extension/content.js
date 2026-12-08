@@ -259,7 +259,7 @@
         inset 0 -1px 0 rgba(15, 23, 42, 0.05),
         var(--shadow);
       color: var(--text-primary);
-      overflow: hidden;
+      overflow: visible;
       opacity: 0;
       transform: translate3d(0, 8px, 0) scale(0.965);
       transition: opacity 170ms cubic-bezier(0.16, 1, 0.3, 1), transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
@@ -291,6 +291,7 @@
       align-items: center;
       justify-content: space-between;
       padding: 11px 14px;
+      border-radius: 22px 22px 0 0;
       border-bottom: 1px solid var(--divider);
       cursor: grab;
       user-select: none;
@@ -457,10 +458,14 @@
     }
 
     .lumina-footer {
+      position: relative;
+      z-index: 8;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 9px 22px 9px 14px;
+      gap: 8px;
+      padding: 9px 18px 9px 14px;
+      border-radius: 0 0 22px 22px;
       border-top: 1px solid var(--divider);
       background: var(--footer-tint);
       font-size: 11.5px;
@@ -544,9 +549,11 @@
     }
 
     .lumina-provider-switch {
+      position: relative;
       display: inline-flex;
       align-items: center;
       gap: 2px;
+      flex-shrink: 0;
     }
 
     .lumina-provider-btn {
@@ -558,6 +565,7 @@
       padding: 3px 7px;
       border-radius: 7px;
       cursor: pointer;
+      white-space: nowrap;
       transition: background 140ms ease, color 140ms ease;
     }
 
@@ -569,6 +577,119 @@
     .lumina-provider-btn.active {
       background: var(--accent-soft);
       color: var(--accent);
+    }
+
+    .lumina-more-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .lumina-more-caret {
+      font-size: 9.5px;
+      line-height: 1;
+      opacity: 0.78;
+      transition: transform 140ms ease;
+    }
+
+    .lumina-more-trigger.open .lumina-more-caret {
+      transform: rotate(180deg);
+    }
+
+    .lumina-more-menu {
+      position: absolute;
+      left: 0;
+      bottom: calc(100% + 10px);
+      width: 248px;
+      padding: 8px;
+      border-radius: 16px;
+      background: var(--glass-grad);
+      backdrop-filter: blur(42px) saturate(225%);
+      -webkit-backdrop-filter: blur(42px) saturate(225%);
+      border: 1px solid var(--glass-border);
+      outline: 0.5px solid var(--glass-stroke);
+      box-shadow: inset 0 1px 0 var(--glass-highlight), 0 18px 40px -12px rgba(15, 23, 42, 0.34);
+      display: none;
+      flex-direction: column;
+      gap: 7px;
+      z-index: 30;
+    }
+
+    .lumina-more-menu.open {
+      display: flex;
+    }
+
+    .lumina-more-group-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 6px 3px;
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--text-muted);
+      opacity: 0.85;
+    }
+
+    .lumina-more-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+    }
+
+    .lumina-more-item {
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 6px 8px;
+      border-radius: 10px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      transition: background 140ms ease, color 140ms ease;
+    }
+
+    .lumina-more-item:hover {
+      background: var(--btn-hover);
+    }
+
+    .lumina-more-item.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .lumina-more-key {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      color: var(--text-muted);
+      opacity: 0.78;
+    }
+
+    .lumina-more-sep {
+      height: 1px;
+      background: var(--divider);
+      margin: 1px 2px;
+    }
+
+    .lumina-hint-label {
+      font-size: 11px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 148px;
+    }
+
+    .lumina-hint-label.is-fallback {
+      color: #b45309;
+      font-weight: 500;
+    }
+
+    .lumina-root.dark .lumina-hint-label.is-fallback {
+      color: #fcd34d;
     }
 
     @keyframes luminaShimmer {
@@ -607,7 +728,43 @@
     close: ['M18 6L6 18', 'M6 6l12 12']
   };
 
-  let rootEl, langMetaEl, sourceTextEl, targetContainerEl, sourceSpeakBtn, targetSpeakBtn, copyBtn, pinBtn, youdaoDictLink, ttsHintEl, providerBtns = {};
+  let rootEl, langMetaEl, sourceTextEl, targetContainerEl, sourceSpeakBtn, targetSpeakBtn, copyBtn, pinBtn, youdaoDictLink, ttsHintEl, moreTriggerBtn, moreTriggerLabelEl, moreMenuEl, providerSwitchEl;
+  let providerBtns = {};
+  let moreMenuBtns = {};
+  let moreMenuOpen = false;
+
+  const PINNED_PROVIDERS = [
+    { id: 'deepseek', label: 'DeepSeek', shortLabel: 'DeepSeek', shortcut: 1 },
+    { id: 'youdao', label: '有道翻译', shortLabel: '有道', shortcut: 2 },
+    { id: 'bing', label: '必应翻译', shortLabel: '必应', shortcut: 3 }
+  ];
+  const OVERFLOW_PROVIDERS = {
+    google: { id: 'google', label: 'Google 翻译', shortLabel: 'Google', shortcut: 4 },
+    gemini: { id: 'gemini', label: 'Gemini', shortLabel: 'Gemini', shortcut: 5 },
+    qwen: { id: 'qwen', label: 'Qwen', shortLabel: 'Qwen', shortcut: 6 }
+  };
+  const ALL_QUICK_ORDER = ['deepseek', 'youdao', 'bing', 'google', 'gemini', 'qwen'];
+
+  function closeMoreMenu() {
+    moreMenuOpen = false;
+    if (moreMenuEl) moreMenuEl.classList.remove('open');
+    if (moreTriggerBtn) {
+      moreTriggerBtn.classList.remove('open');
+      moreTriggerBtn.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  function selectProviderFromUI(providerId) {
+    closeMoreMenu();
+    currentState.provider = providerId;
+    settings.provider = providerId;
+    settingsLoaded = true;
+    updateProviderButtons();
+    safeSendMessage({ type: 'LUMINA_UPDATE_PREF', payload: { provider: providerId } });
+    if (currentState.sourceText) {
+      runTranslation(currentState.sourceText, providerId);
+    }
+  }
 
   function ensureUI() {
     if (hostEl) return;
@@ -756,38 +913,112 @@
 
     body.append(sourceBlock, divider, targetBlock);
 
-    // Footer (Quick provider switcher)
+    // Footer (Plan A Quick Provider Switcher: 3 Pinned + Smart Overflow Menu)
     const footer = document.createElement('div');
     footer.className = 'lumina-footer';
 
-    const providerSwitch = document.createElement('div');
-    providerSwitch.className = 'lumina-provider-switch';
-    [
-      { id: 'gemini', label: 'Gemini' },
-      { id: 'deepseek', label: 'DeepSeek' },
-      { id: 'qwen', label: 'Qwen' },
-      { id: 'youdao', label: '有道' }
-    ].forEach((p) => {
+    providerSwitchEl = document.createElement('div');
+    providerSwitchEl.className = 'lumina-provider-switch';
+
+    PINNED_PROVIDERS.forEach((p) => {
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className = 'lumina-provider-btn';
-      btn.textContent = p.label;
-      btn.addEventListener('click', () => {
-        currentState.provider = p.id;
-        settings.provider = p.id;
-        settingsLoaded = true;
-        updateProviderButtons();
-        safeSendMessage({ type: 'LUMINA_UPDATE_PREF', payload: { provider: p.id } });
-        runTranslation(currentState.sourceText, p.id);
+      btn.textContent = p.shortLabel;
+      btn.title = `${p.label}（快捷键 ${p.shortcut}）`;
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        selectProviderFromUI(p.id);
       });
       providerBtns[p.id] = btn;
-      providerSwitch.appendChild(btn);
+      providerSwitchEl.appendChild(btn);
     });
 
+    // 4th Smart Overflow Trigger
+    moreTriggerBtn = document.createElement('button');
+    moreTriggerBtn.type = 'button';
+    moreTriggerBtn.className = 'lumina-provider-btn lumina-more-trigger';
+    moreTriggerBtn.title = '更多引擎：Google 翻译 · Gemini · Qwen（快捷键 1–6）';
+    moreTriggerBtn.setAttribute('aria-expanded', 'false');
+    moreTriggerLabelEl = document.createElement('span');
+    moreTriggerLabelEl.textContent = '更多';
+    const caret = document.createElement('span');
+    caret.className = 'lumina-more-caret';
+    caret.textContent = '▾';
+    moreTriggerBtn.append(moreTriggerLabelEl, caret);
+    moreTriggerBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      moreMenuOpen = !moreMenuOpen;
+      moreMenuEl.classList.toggle('open', moreMenuOpen);
+      moreTriggerBtn.classList.toggle('open', moreMenuOpen);
+      moreTriggerBtn.setAttribute('aria-expanded', String(moreMenuOpen));
+    });
+    providerSwitchEl.appendChild(moreTriggerBtn);
+
+    // Upward 2-column Apple Liquid Glass menu
+    moreMenuEl = document.createElement('div');
+    moreMenuEl.className = 'lumina-more-menu';
+    moreMenuEl.addEventListener('mousedown', (e) => e.stopPropagation());
+
+    const buildMenuGroup = (titleLeft, titleRight, entries) => {
+      const group = document.createElement('div');
+      const head = document.createElement('div');
+      head.className = 'lumina-more-group-head';
+      const l = document.createElement('span');
+      l.textContent = titleLeft;
+      const r = document.createElement('span');
+      r.textContent = titleRight;
+      head.append(l, r);
+
+      const grid = document.createElement('div');
+      grid.className = 'lumina-more-grid';
+      entries.forEach((item) => {
+        const itemBtn = document.createElement('button');
+        itemBtn.type = 'button';
+        itemBtn.className = 'lumina-more-item';
+        const lbl = document.createElement('span');
+        lbl.textContent = item.label;
+        const keyHint = document.createElement('span');
+        keyHint.className = 'lumina-more-key';
+        keyHint.textContent = String(item.shortcut);
+        itemBtn.append(lbl, keyHint);
+        itemBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          selectProviderFromUI(item.id);
+        });
+        moreMenuBtns[item.id] = itemBtn;
+        grid.appendChild(itemBtn);
+      });
+      group.append(head, grid);
+      return group;
+    };
+
+    const freeGroup = buildMenuGroup('免配置免费', '免 Key', [
+      { id: 'bing', label: '必应翻译', shortcut: 3 },
+      { id: 'google', label: 'Google 翻译', shortcut: 4 }
+    ]);
+    const sep = document.createElement('div');
+    sep.className = 'lumina-more-sep';
+    const aiGroup = buildMenuGroup('AI 与词典引擎', '按 1–6 秒切', [
+      { id: 'deepseek', label: 'DeepSeek', shortcut: 1 },
+      { id: 'youdao', label: '有道', shortcut: 2 },
+      { id: 'gemini', label: 'Gemini', shortcut: 5 },
+      { id: 'qwen', label: 'Qwen', shortcut: 6 }
+    ]);
+    moreMenuEl.append(freeGroup, sep, aiGroup);
+    providerSwitchEl.appendChild(moreMenuEl);
+
     ttsHintEl = document.createElement('span');
+    ttsHintEl.className = 'lumina-hint-label';
     ttsHintEl.textContent = 'Google Cloud TTS';
-    footer.append(providerSwitch, ttsHintEl);
+    footer.append(providerSwitchEl, ttsHintEl);
 
     cardEl.append(header, body, footer);
+    cardEl.addEventListener('mousedown', (e) => {
+      if (moreMenuOpen && providerSwitchEl && !providerSwitchEl.contains(e.target)) {
+        closeMoreMenu();
+      }
+    });
     attachCardResizeHandles(cardEl);
     applySavedCardSize();
     rootEl.appendChild(cardEl);
@@ -795,10 +1026,20 @@
     applyTheme();
   }
 
-  function updateTtsHint() {
+  function updateTtsHint(fallbackNotice) {
     const isGeminiTts = settings.tts?.engine === 'gemini-tts';
     const label = isGeminiTts ? 'Gemini-TTS' : 'Google Cloud TTS';
-    if (ttsHintEl) ttsHintEl.textContent = label;
+    if (ttsHintEl) {
+      if (fallbackNotice) {
+        ttsHintEl.textContent = fallbackNotice;
+        ttsHintEl.title = fallbackNotice;
+        ttsHintEl.classList.add('is-fallback');
+      } else {
+        ttsHintEl.textContent = label;
+        ttsHintEl.title = label;
+        ttsHintEl.classList.remove('is-fallback');
+      }
+    }
     if (sourceSpeakBtn) sourceSpeakBtn.title = `${label} 朗读原文`;
     if (targetSpeakBtn) targetSpeakBtn.title = `${label} 朗读译文`;
   }
@@ -810,9 +1051,18 @@
   }
 
   function updateProviderButtons() {
+    const active = currentState.provider || settings.provider || 'deepseek';
     Object.entries(providerBtns).forEach(([id, btn]) => {
-      btn.classList.toggle('active', id === currentState.provider);
+      btn.classList.toggle('active', id === active);
     });
+    Object.entries(moreMenuBtns).forEach(([id, btn]) => {
+      btn.classList.toggle('active', id === active);
+    });
+    const overflowMeta = OVERFLOW_PROVIDERS[active];
+    if (moreTriggerBtn && moreTriggerLabelEl) {
+      moreTriggerLabelEl.textContent = overflowMeta ? overflowMeta.shortLabel : '更多';
+      moreTriggerBtn.classList.toggle('active', Boolean(overflowMeta));
+    }
     if (youdaoDictLink) {
       const q = (currentState.sourceText || '').trim();
       youdaoDictLink.href = q
@@ -1251,6 +1501,12 @@
       reloadBtn.textContent = '刷新当前页面';
       reloadBtn.addEventListener('click', () => window.location.reload());
       wrap.appendChild(reloadBtn);
+    } else if (/尚未配置|API Key|应用 ID/.test(String(message || ''))) {
+      const switchFreeBtn = document.createElement('button');
+      switchFreeBtn.className = 'lumina-reload-btn';
+      switchFreeBtn.textContent = '切换免 Key 必应翻译';
+      switchFreeBtn.addEventListener('click', () => selectProviderFromUI('bing'));
+      wrap.appendChild(switchFreeBtn);
     }
     targetContainerEl.replaceChildren(wrap);
   }
@@ -1283,6 +1539,7 @@
     const desiredTarget = targetLangOverride || (settingsLoaded ? settings.targetLang : undefined);
     sourceTextEl.textContent = text;
     updateProviderButtons();
+    updateTtsHint('');
     showLoadingSkeleton();
     stopAudio();
 
@@ -1308,12 +1565,13 @@
         currentState.translatedText = d.translatedText;
         currentState.sourceLang = d.sourceLang;
         currentState.targetLang = d.targetLang;
-        if (d.provider) {
+        if (d.provider && !d.fallbackFrom) {
           currentState.provider = d.provider;
           settings.provider = d.provider;
           settingsLoaded = true;
           updateProviderButtons();
         }
+        updateTtsHint(d.fallbackNotice || '');
         langMetaEl.textContent = `${d.sourceLang.startsWith('zh') ? '中文' : d.sourceLang.split('-')[0].toUpperCase()} ⇄ ${d.targetLang.startsWith('zh') ? '中文' : d.targetLang.split('-')[0].toUpperCase()}`;
         targetContainerEl.textContent = d.translatedText;
       }
@@ -1353,6 +1611,7 @@
   }
 
   function hideCard(force = false) {
+    closeMoreMenu();
     if (isPinned && !force) return;
     if (cardEl) cardEl.classList.remove('visible');
     stopAudio();
@@ -1395,14 +1654,45 @@
 
   const handleMouseDown = (e) => {
     if (hostEl && hostEl.contains(e.target)) return;
+    closeMoreMenu();
     hideTrigger();
     hideCard(false);
   };
 
   const handleKeyDown = (e) => {
     if (e.key === 'Escape') {
+      if (moreMenuOpen) {
+        closeMoreMenu();
+        return;
+      }
       hideTrigger();
       hideCard(true);
+      return;
+    }
+    if (
+      cardEl &&
+      cardEl.classList.contains('visible') &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      e.key >= '1' &&
+      e.key <= '6'
+    ) {
+      const target = e.target;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const nextProvider = ALL_QUICK_ORDER[Number(e.key) - 1];
+      if (nextProvider) {
+        e.preventDefault();
+        selectProviderFromUI(nextProvider);
+      }
     }
   };
 

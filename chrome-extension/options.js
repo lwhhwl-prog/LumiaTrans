@@ -250,8 +250,11 @@ async function runProviderConnectivityTest(provider, btnId, msgId) {
   const msgEl = $(msgId);
   const form = collectForm();
 
-  const endpoint = form.endpoints[provider];
-  await ensureHostPermission(endpoint);
+  const isFree = provider === 'bing' || provider === 'google';
+  const endpoint = isFree ? '' : form.endpoints[provider];
+  if (endpoint) {
+    await ensureHostPermission(endpoint);
+  }
 
   btn.disabled = true;
   const origLabel = btn.textContent;
@@ -259,8 +262,9 @@ async function runProviderConnectivityTest(provider, btnId, msgId) {
   msgEl.className = 'test-msg';
   msgEl.textContent = '正在请求接口探测连通性…';
 
-  const payload =
-    provider === 'youdao'
+  const payload = isFree
+    ? { provider }
+    : provider === 'youdao'
       ? {
           provider: 'youdao',
           endpoint,
@@ -286,21 +290,28 @@ async function runProviderConnectivityTest(provider, btnId, msgId) {
       msgEl.textContent = res?.error || chrome.runtime.lastError?.message || '连通性测试失败';
       return;
     }
-    const { latencyMs, model, sampleOutput } = res.data;
+    const { latencyMs, model, sampleOutput, fallbackNotice } = res.data;
     const latestForm = collectForm();
     const hasKeyFor = (p) => {
+      if (p === 'bing' || p === 'google') return true;
       if (p === 'youdao') return Boolean(latestForm.apiKeys.youdaoAppKey && latestForm.apiKeys.youdaoAppSecret);
       return Boolean(latestForm.apiKeys[p]);
     };
     let switchedNote = '';
-    if (latestForm.provider !== provider && !hasKeyFor(latestForm.provider)) {
+    if (!isFree && latestForm.provider !== provider && !hasKeyFor(latestForm.provider)) {
       latestForm.provider = provider;
       $('provider').value = provider;
       switchedNote = ' · 已自动设为首选引擎';
     }
+    const noticeSuffix = fallbackNotice ? ` · ${fallbackNotice}` : '';
+    if (isFree) {
+      msgEl.className = 'test-msg ok';
+      msgEl.textContent = `${provider === 'bing' ? '必应翻译' : 'Google 翻译'}可用（${model}）· ${latencyMs}ms · 响应：“${sampleOutput}”${noticeSuffix}`;
+      return;
+    }
     chrome.storage.local.set({ luminaSettings: latestForm }, () => {
       msgEl.className = 'test-msg ok';
-      msgEl.textContent = `已连通（${model}）· ${latencyMs}ms · 响应：“${sampleOutput}” · 已自动保存${switchedNote}`;
+      msgEl.textContent = `已连通（${model}）· ${latencyMs}ms · 响应：“${sampleOutput}” · 已自动保存${switchedNote}${noticeSuffix}`;
     });
   });
 }
@@ -316,6 +327,12 @@ $('testQwenBtn').addEventListener('click', () =>
 );
 $('testYoudaoBtn').addEventListener('click', () =>
   runProviderConnectivityTest('youdao', 'testYoudaoBtn', 'testMsgYoudao')
+);
+$('testBingBtn')?.addEventListener('click', () =>
+  runProviderConnectivityTest('bing', 'testBingBtn', 'testMsgFree')
+);
+$('testGoogleBtn')?.addEventListener('click', () =>
+  runProviderConnectivityTest('google', 'testGoogleBtn', 'testMsgFree')
 );
 
 $('ttsEngine').addEventListener('change', updateTtsEngineUI);
