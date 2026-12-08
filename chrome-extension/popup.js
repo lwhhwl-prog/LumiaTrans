@@ -39,16 +39,30 @@ function renderDirection() {
   updateYoudaoDictLink();
 }
 
+function mergePopupSettings(incoming) {
+  const base = globalThis.LUMINA_DEFAULTS;
+  return {
+    ...base,
+    ...currentSettings,
+    ...(incoming || {}),
+    tts: {
+      ...(base?.tts || {}),
+      ...(currentSettings?.tts || {}),
+      ...(incoming?.tts || {}),
+    },
+  };
+}
+
 chrome.storage.local.get('luminaSettings', (res) => {
   if (res?.luminaSettings) {
-    currentSettings = { ...currentSettings, ...res.luminaSettings };
+    currentSettings = mergePopupSettings(res.luminaSettings);
   }
   renderDirection();
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.luminaSettings?.newValue) {
-    currentSettings = { ...currentSettings, ...changes.luminaSettings.newValue };
+    currentSettings = mergePopupSettings(changes.luminaSettings.newValue);
     renderDirection();
   }
 });
@@ -164,14 +178,24 @@ function speakPopupWithSystemTts(text, lang, meta, reqId) {
     // ignore
   }
   const voices = window.speechSynthesis.getVoices();
-  const pickVoice = (prefix) =>
-    voices.find(
-      (v) =>
-        v.lang.toLowerCase().startsWith(prefix) &&
-        /natural|enhanced|google|samantha|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i.test(v.name)
-    ) || voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+  const qualityRe = /natural|enhanced|google|samantha|daniel|serena|kate|alex|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i;
+  const pickVoice = (locale) => {
+    const lower = String(locale || 'en-US').toLowerCase();
+    const prefix = lower.startsWith('zh') ? 'zh' : 'en';
+    if (lower === 'en-gb' || lower === 'en-us') {
+      const exactQuality = voices.find((v) => v.lang.toLowerCase() === lower && qualityRe.test(v.name));
+      if (exactQuality) return exactQuality;
+      const exact = voices.find((v) => v.lang.toLowerCase() === lower);
+      if (exact) return exact;
+    }
+    return (
+      voices.find((v) => v.lang.toLowerCase().startsWith(prefix) && qualityRe.test(v.name)) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(prefix))
+    );
+  };
 
-  const fallbackLang = meta?.lang || lang || (/[\u4e00-\u9fff]/.test(text) ? 'zh-CN' : 'en-US');
+  const defaultEnAccent = currentSettings?.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+  const fallbackLang = meta?.lang || lang || (/[\u4e00-\u9fff]/.test(text) ? 'zh-CN' : defaultEnAccent);
   const queue =
     Array.isArray(meta?.segments) && meta.segments.length > 0
       ? meta.segments
@@ -182,11 +206,16 @@ function speakPopupWithSystemTts(text, lang, meta, reqId) {
   popupUtterances = [];
   queue.forEach((seg) => {
     const utter = new SpeechSynthesisUtterance(seg.text);
-    const targetLang = seg.lang && seg.lang.startsWith('zh') ? 'zh-CN' : 'en-US';
-    const prefix = targetLang.startsWith('zh') ? 'zh' : 'en';
+    const targetLang = seg.lang && seg.lang.startsWith('zh')
+      ? 'zh-CN'
+      : seg.lang === 'en-GB'
+        ? 'en-GB'
+        : seg.lang === 'en-US'
+          ? 'en-US'
+          : defaultEnAccent;
     utter.lang = targetLang;
     utter.rate = rate;
-    const preferred = pickVoice(prefix);
+    const preferred = pickVoice(targetLang);
     if (preferred) utter.voice = preferred;
     const release = () => {
       popupUtterances = popupUtterances.filter((u) => u !== utter);
@@ -203,7 +232,8 @@ function playTts(text, lang) {
   statusMsg.textContent = '';
   stopPopupAudio();
   const reqId = popupTtsSeq;
-  chrome.runtime.sendMessage({ type: 'LUMINA_TTS', payload: { text, lang } }, (res) => {
+  const englishAccent = currentSettings?.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+  chrome.runtime.sendMessage({ type: 'LUMINA_TTS', payload: { text, lang, englishAccent } }, (res) => {
     if (reqId !== popupTtsSeq) return;
     if (chrome.runtime.lastError || !res?.ok) {
       speakPopupWithSystemTts(text, lang, null, reqId);
@@ -244,12 +274,15 @@ function playTts(text, lang) {
 
 document.getElementById('speakSource').addEventListener('click', () => {
   const isToZh = (currentSettings.targetLang || 'zh-CN').startsWith('zh');
-  playTts(sourceInput.value.trim(), lastResult?.sourceLang || (isToZh ? 'en-US' : 'zh-CN'));
+  const enAccent = currentSettings?.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+  playTts(sourceInput.value.trim(), lastResult?.sourceLang || (isToZh ? enAccent : 'zh-CN'));
 });
 
 document.getElementById('speakTarget').addEventListener('click', () => {
   if (lastResult?.translatedText) {
-    playTts(lastResult.translatedText, lastResult.targetLang);
+    const enAccent = currentSettings?.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+    const targetLang = lastResult.targetLang?.startsWith('zh') ? 'zh-CN' : enAccent;
+    playTts(lastResult.translatedText, targetLang);
   }
 });
 

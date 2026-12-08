@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowLeftRight,
   BookOpen,
   Download,
@@ -12,7 +13,6 @@ import {
   Pause,
   Play,
   Search,
-  Sparkles,
   Volume2,
   X,
 } from 'lucide-react';
@@ -24,12 +24,25 @@ import {
   type DocParagraph,
   type ParsedDocument,
 } from '../lib/docParser';
-import type { ExtensionConfig, ProviderId } from '../types';
+import {
+  extractLookupEnglishWord,
+  isWordEtymologyEligible,
+  loadEtymologyExpandedPref,
+  saveEtymologyExpandedPref,
+  subscribeEtymologyExpandedPref,
+} from '../lib/wordLookup';
+import { PhoneticAccentStrip, WordEtymologyBlock } from './WordEtymologyBlock';
+import type { ExtensionConfig, ProviderId, WordEtymology } from '../types';
 
 interface DeepExplainResult {
   word: string;
   alignedSpan: string;
   phonetic: string;
+  phoneticUk?: string;
+  phoneticUs?: string;
+  lookupWord?: string;
+  etymologyEligible?: boolean;
+  etymology?: WordEtymology | null;
   partOfSpeech: string;
   contextualMeaning: string;
   nuance: string;
@@ -38,6 +51,15 @@ interface DeepExplainResult {
   speakLang: string;
   provider?: string;
   model?: string;
+}
+
+interface ExplainTrailItem {
+  selectedText: string;
+  side: 'source' | 'target';
+  sentenceId: string;
+  sentenceText: string;
+  pairedSentenceText: string;
+  standaloneWord?: boolean;
 }
 
 interface ExplainCardState {
@@ -49,6 +71,7 @@ interface ExplainCardState {
   sentenceId: string;
   sentenceText: string;
   pairedSentenceText: string;
+  standaloneWord?: boolean;
   loading: boolean;
   error: string | null;
   data: DeepExplainResult | null;
@@ -61,9 +84,9 @@ interface DocumentReaderProps {
   speakingKey: string | null;
 }
 
-const SAMPLE_DOC_TEXT = `Optical Liquid Glass Interfaces and Neural Speech Synthesis
+const SAMPLE_DOC_TEXT = `Clear Reading Interfaces and Bilingual Speech Synthesis
 
-Modern spatial interfaces are moving away from opaque, flat containers toward physically inspired refractive optics. By combining multi-layer backdrop saturation, specular meniscus highlights, and hairline inner rims, translucent panels remain effortlessly legible over complex content while preserving spatial depth.
+Modern reading tools work best when interface chrome stays quiet and lets typography lead. With clean translucent surfaces and hairline borders, floating panels remain legible over dense technical pages without pulling focus away from the text.
 
 In bilingual technical reading, sentence-level structural alignment eliminates the cognitive friction of hunting back and forth across two dense pages. When a reader selects an unfamiliar phrase in either the source or translated column, instant bidirectional highlighting anchors attention to the exact corresponding expression.
 
@@ -406,6 +429,23 @@ export const DocumentReader = React.memo(function DocumentReader({
     return { width: 376, height: null };
   });
 
+  const [etymologyExpanded, setEtymologyExpanded] = useState<boolean>(() => loadEtymologyExpandedPref());
+  const etymologyExpandedRef = useRef<boolean>(etymologyExpanded);
+  const [etymologyLoading, setEtymologyLoading] = useState(false);
+  const [explainTrail, setExplainTrail] = useState<ExplainTrailItem[]>([]);
+  const etymAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    etymologyExpandedRef.current = etymologyExpanded;
+  }, [etymologyExpanded]);
+
+  useEffect(() => {
+    return subscribeEtymologyExpandedPref((next) => {
+      etymologyExpandedRef.current = next;
+      setEtymologyExpanded(next);
+    });
+  }, []);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const readerPanelRef = useRef<HTMLDivElement | null>(null);
@@ -437,6 +477,7 @@ export const DocumentReader = React.memo(function DocumentReader({
       if (activePointerCleanupRef.current) activePointerCleanupRef.current();
       if (cacheSaveTimerRef.current !== null) window.clearTimeout(cacheSaveTimerRef.current);
       explainAbortRef.current?.abort();
+      etymAbortRef.current?.abort();
       batchAbortControllersRef.current.forEach((c) => c.abort());
       batchAbortControllersRef.current.clear();
     };
@@ -1160,6 +1201,7 @@ export const DocumentReader = React.memo(function DocumentReader({
       setParseProgress(`正在解析 ${file.name}…`);
       setActiveSids([]);
       setSpotlightMap(null);
+      setExplainTrail([]);
       setExplainCard((c) => ({ ...c, open: false }));
 
       try {
@@ -1186,8 +1228,9 @@ export const DocumentReader = React.memo(function DocumentReader({
     setParseError(null);
     setActiveSids([]);
     setSpotlightMap(null);
+    setExplainTrail([]);
     setExplainCard((c) => ({ ...c, open: false }));
-    const sample = parsePlainText(SAMPLE_DOC_TEXT, 'Liquid-Glass-Architecture-Paper.txt', SAMPLE_DOC_TEXT.length);
+    const sample = parsePlainText(SAMPLE_DOC_TEXT, 'Bilingual-Reading-Interfaces-Paper.txt', SAMPLE_DOC_TEXT.length);
     setDoc(sample);
     if (config.targetLang !== 'zh-CN') {
       onConfigChange({ targetLang: 'zh-CN' });
@@ -1203,16 +1246,24 @@ export const DocumentReader = React.memo(function DocumentReader({
       pairedSentenceText: string;
       x: number;
       y: number;
+      standaloneWord?: boolean;
+      keepPosition?: boolean;
     }) => {
       explainAbortRef.current?.abort();
+      etymAbortRef.current?.abort();
+      setEtymologyLoading(false);
       const controller = new AbortController();
       explainAbortRef.current = controller;
 
       // Clamp popover coordinates cleanly inside viewport using user's persisted explainSize
       const cardW = Math.min(explainSize.width || 376, window.innerWidth - 24);
       const cardH = Math.min(explainSize.height || 340, window.innerHeight - 96);
-      const clampedX = Math.max(16, Math.min(window.innerWidth - cardW - 16, params.x - cardW / 2));
-      const clampedY = Math.max(80, Math.min(window.innerHeight - cardH - 16, params.y + 14));
+      const clampedX = params.keepPosition
+        ? params.x
+        : Math.max(16, Math.min(window.innerWidth - cardW - 16, params.x - cardW / 2));
+      const clampedY = params.keepPosition
+        ? params.y
+        : Math.max(80, Math.min(window.innerHeight - cardH - 16, params.y + 14));
 
       setExplainCard({
         open: true,
@@ -1223,6 +1274,7 @@ export const DocumentReader = React.memo(function DocumentReader({
         sentenceId: params.sentenceId,
         sentenceText: params.sentenceText,
         pairedSentenceText: params.pairedSentenceText,
+        standaloneWord: Boolean(params.standaloneWord),
         loading: true,
         error: null,
         data: null,
@@ -1238,6 +1290,8 @@ export const DocumentReader = React.memo(function DocumentReader({
             side: params.side,
             sentenceText: params.sentenceText,
             pairedSentenceText: params.pairedSentenceText,
+            includeEtymology: etymologyExpandedRef.current,
+            standaloneWord: Boolean(params.standaloneWord),
             provider: config.provider,
             model: activeModel,
             endpoint: activeEndpoint,
@@ -1245,14 +1299,14 @@ export const DocumentReader = React.memo(function DocumentReader({
             qwenThinking: config.qwenThinking,
           }),
         });
-        const data = await res.json();
+        const data = (await res.json()) as DeepExplainResult & { error?: string };
         if (!res.ok) {
           setExplainCard((prev) => ({ ...prev, loading: false, error: data.error || '深度解析失败' }));
           return;
         }
         setExplainCard((prev) => ({ ...prev, loading: false, data }));
-        // Apply word-level spotlight on the OPPOSITE side!
-        if (data.alignedSpan && params.sentenceId) {
+        // Apply word-level spotlight on the OPPOSITE side for contextual selections!
+        if (!params.standaloneWord && data.alignedSpan && params.sentenceId) {
           setSpotlightMap({
             targetSide: params.side === 'target' ? 'source' : 'target',
             sid: params.sentenceId,
@@ -1266,6 +1320,141 @@ export const DocumentReader = React.memo(function DocumentReader({
     },
     [activeEndpoint, activeModel, config.deepseekThinking, config.provider, config.qwenThinking, explainSize.height, explainSize.width],
   );
+
+  const handleToggleExplainEtymology = useCallback(async () => {
+    const next = !etymologyExpandedRef.current;
+    etymologyExpandedRef.current = next;
+    setEtymologyExpanded(next);
+    saveEtymologyExpandedPref(next);
+
+    if (!next) return;
+    const data = explainCard.data;
+    if (!data || data.etymology !== null && data.etymology !== undefined) return;
+    const lookupWord =
+      data.lookupWord ||
+      extractLookupEnglishWord(explainCard.selectedText) ||
+      extractLookupEnglishWord(data.alignedSpan) ||
+      extractLookupEnglishWord(data.speakText);
+    if (!lookupWord || !isWordEtymologyEligible(lookupWord)) return;
+
+    etymAbortRef.current?.abort();
+    const controller = new AbortController();
+    etymAbortRef.current = controller;
+    setEtymologyLoading(true);
+    try {
+      const res = await fetch('/api/word-insights', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          word: lookupWord,
+          includeEtymology: true,
+          provider: config.provider,
+          model: activeModel,
+          endpoint: activeEndpoint,
+        }),
+      });
+      if (!res.ok) return;
+      const insights = (await res.json()) as {
+        phoneticUk?: string;
+        phoneticUs?: string;
+        etymology?: WordEtymology | null;
+      };
+      setExplainCard((prev) => {
+        if (!prev.data) return prev;
+        const currentWord = (
+          prev.data.lookupWord ||
+          extractLookupEnglishWord(prev.selectedText) ||
+          extractLookupEnglishWord(prev.data.alignedSpan) ||
+          extractLookupEnglishWord(prev.data.speakText) ||
+          ''
+        ).toLowerCase();
+        if (currentWord && currentWord !== lookupWord.toLowerCase()) return prev;
+        return {
+          ...prev,
+          data: {
+            ...prev.data,
+            phoneticUk: prev.data.phoneticUk || insights.phoneticUk || '',
+            phoneticUs: prev.data.phoneticUs || insights.phoneticUs || '',
+            etymology: insights.etymology ?? null,
+          },
+        };
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+    } finally {
+      setEtymologyLoading(false);
+    }
+  }, [activeEndpoint, activeModel, config.provider, explainCard.data, explainCard.selectedText]);
+
+  const handleJumpExplainCognate = useCallback(
+    (cognateWord: string) => {
+      if (!cognateWord) return;
+      setExplainTrail((prev) => [
+        ...prev.slice(-9),
+        {
+          selectedText: explainCard.selectedText,
+          side: explainCard.side,
+          sentenceId: explainCard.sentenceId,
+          sentenceText: explainCard.sentenceText,
+          pairedSentenceText: explainCard.pairedSentenceText,
+          standaloneWord: explainCard.standaloneWord,
+        },
+      ]);
+      void runDeepExplain({
+        selectedText: cognateWord,
+        side: 'source',
+        sentenceId: explainCard.sentenceId,
+        sentenceText: explainCard.sentenceText,
+        pairedSentenceText: explainCard.pairedSentenceText,
+        x: explainCard.x,
+        y: explainCard.y,
+        standaloneWord: true,
+        keepPosition: true,
+      });
+    },
+    [
+      explainCard.pairedSentenceText,
+      explainCard.selectedText,
+      explainCard.sentenceId,
+      explainCard.sentenceText,
+      explainCard.side,
+      explainCard.standaloneWord,
+      explainCard.x,
+      explainCard.y,
+      runDeepExplain,
+    ],
+  );
+
+  const handleBackExplainTrail = useCallback(() => {
+    setExplainTrail((prev) => {
+      if (prev.length === 0) return prev;
+      const target = prev[prev.length - 1];
+      const next = prev.slice(0, -1);
+      window.setTimeout(() => {
+        void runDeepExplain({
+          ...target,
+          x: explainCard.x,
+          y: explainCard.y,
+          keepPosition: true,
+        });
+      }, 0);
+      return next;
+    });
+  }, [explainCard.x, explainCard.y, runDeepExplain]);
+
+  // Alt+ArrowLeft navigates back in cognate explain trail while card is open
+  useEffect(() => {
+    if (!explainCard.open || explainTrail.length === 0) return;
+    const onAltBack = (e: KeyboardEvent) => {
+      if (e.altKey && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleBackExplainTrail();
+      }
+    };
+    window.addEventListener('keydown', onAltBack);
+    return () => window.removeEventListener('keydown', onAltBack);
+  }, [explainCard.open, explainTrail.length, handleBackExplainTrail]);
 
   // Handle selection inside either Left (source) or Right (target) column
   const handleDeckMouseUp = useCallback(() => {
@@ -1295,6 +1484,7 @@ export const DocumentReader = React.memo(function DocumentReader({
     // Always trigger contextual deep explain + opposite word highlight when selecting in right column
     // or selecting a short word/phrase (<= 60 chars) in left column
     if (side === 'target' || selectedText.length <= 60) {
+      setExplainTrail([]);
       void runDeepExplain({
         selectedText,
         side,
@@ -1383,7 +1573,7 @@ export const DocumentReader = React.memo(function DocumentReader({
               onClick={handleLoadSample}
               className="liquid-btn-glass px-3.5 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <Sparkles className="w-3.5 h-3.5 text-[#0071e3] dark:text-[#4ea5ff]" />
+              <FileText className="w-3.5 h-3.5 text-[#0071e3] dark:text-[#4ea5ff]" />
               载入演示文档
             </button>
             <button
@@ -1397,7 +1587,7 @@ export const DocumentReader = React.memo(function DocumentReader({
           </div>
         </div>
 
-        {/* Main Liquid Glass Deck (Embedded OR Floating Movable/Resizable Window) */}
+        {/* Main Bilingual Reader Deck (Embedded OR Floating Movable/Resizable Window) */}
         <div
           ref={readerPanelRef}
           style={
@@ -1450,7 +1640,7 @@ export const DocumentReader = React.memo(function DocumentReader({
                 {parsing ? parseProgress || '正在解析文档…' : '将 PDF、Word (.docx) 或 TXT 文件拖拽至此'}
               </h3>
               <p className="mt-2 text-[13px] text-slate-600 dark:text-slate-300 max-w-lg leading-relaxed">
-                支持中英文文档离线解析、PDF 智能断行修复、按句双栏对齐与 IndexedDB 秒级缓存。点击右上角「载入演示文档」也可立即体验右侧划词深度精讲与双语语音。
+                支持中英文文档离线解析、PDF 智能断行修复、按句双栏对齐与本地 IndexedDB 缓存。点击右上角「载入演示文档」也可立即体验右侧划词深度精讲与双语语音。
               </p>
               {parseError && (
                 <div className="mt-4 px-4 py-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-600 dark:text-rose-300">
@@ -1775,7 +1965,7 @@ export const DocumentReader = React.memo(function DocumentReader({
         </div>
       </div>
 
-      {/* Floating Apple Liquid Glass Deep-Explain & TTS Card (Movable & Resizable) */}
+      {/* Floating Deep-Explain & TTS Card (Movable & Resizable) */}
       {explainCard.open && (
         <div
           ref={explainCardRef}
@@ -1795,6 +1985,17 @@ export const DocumentReader = React.memo(function DocumentReader({
             className="px-4 py-3 shrink-0 border-b border-slate-900/[0.07] dark:border-white/[0.1] flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing select-none"
           >
             <div className="min-w-0 flex items-center gap-2">
+              {explainTrail.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleBackExplainTrail}
+                  title={`返回：${explainTrail[explainTrail.length - 1].selectedText}`}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 -ml-1 rounded-md text-[11.5px] text-slate-600 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:text-slate-300 dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09] transition-colors shrink-0 cursor-pointer"
+                >
+                  <ArrowLeft className="w-3 h-3" />
+                  <span>返回</span>
+                </button>
+              )}
               <span className="text-[14.5px] font-semibold text-slate-950 dark:text-white truncate">
                 {explainCard.data?.word || explainCard.selectedText}
               </span>
@@ -1807,7 +2008,7 @@ export const DocumentReader = React.memo(function DocumentReader({
             <div className="flex items-center gap-1 shrink-0">
               <a
                 href={`https://dict.youdao.com/w/${encodeURIComponent(
-                  explainCard.data?.alignedSpan || explainCard.selectedText,
+                  explainCard.data?.lookupWord || explainCard.data?.alignedSpan || explainCard.selectedText,
                 )}/`}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -1836,7 +2037,10 @@ export const DocumentReader = React.memo(function DocumentReader({
               </button>
               <button
                 type="button"
-                onClick={() => setExplainCard((prev) => ({ ...prev, open: false }))}
+                onClick={() => {
+                  setExplainTrail([]);
+                  setExplainCard((prev) => ({ ...prev, open: false }));
+                }}
                 title="关闭"
                 className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-slate-500 dark:text-slate-300 hover:bg-slate-900/[0.06] dark:hover:bg-white/[0.1] cursor-pointer"
               >
@@ -1848,62 +2052,121 @@ export const DocumentReader = React.memo(function DocumentReader({
           {/* Card Body */}
           <div
             className={`px-4 py-3.5 flex-1 min-h-0 space-y-3 overflow-y-auto text-[13px] ${
-              explainSize.height ? '' : 'max-h-[340px]'
+              explainSize.height ? '' : 'max-h-[380px]'
             }`}
           >
             {explainCard.loading ? (
               <div className="flex items-center gap-2.5 py-4 text-slate-500 dark:text-slate-300">
                 <Loader2 className="w-4 h-4 animate-spin text-[#0071e3] dark:text-[#4ea5ff]" />
-                <span>正在结合上下文生成深度释义并定位对应原文…</span>
+                <span>
+                  {explainCard.standaloneWord
+                    ? `正在解析同根词 ${explainCard.selectedText}…`
+                    : '正在结合上下文生成深度释义并定位对应原文…'}
+                </span>
               </div>
             ) : explainCard.error ? (
               <div className="text-rose-600 dark:text-rose-300 text-xs py-1">{explainCard.error}</div>
             ) : explainCard.data ? (
-              <>
-                {/* Aligned Opposite Span + Pronunciation */}
-                {explainCard.data.alignedSpan && (
-                  <div className="liquid-well rounded-xl px-3 py-2 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <span className="text-[10.5px] uppercase tracking-wider text-slate-400 block">
-                        {explainCard.side === 'target' ? '对应原文表达（左侧已高亮）' : '对应译文表达（右侧已高亮）'}
-                      </span>
-                      <div className="flex items-baseline gap-2 flex-wrap mt-0.5">
-                        <span className="font-semibold text-[13.5px] text-slate-950 dark:text-white">
-                          {explainCard.data.alignedSpan}
-                        </span>
-                        {explainCard.data.phonetic && (
-                          <span className="text-[11.5px] text-slate-500 dark:text-slate-400 font-mono">
-                            {explainCard.data.phonetic}
-                          </span>
+              (() => {
+                const d = explainCard.data;
+                const lookupWord =
+                  d.lookupWord ||
+                  extractLookupEnglishWord(explainCard.selectedText) ||
+                  extractLookupEnglishWord(d.alignedSpan) ||
+                  extractLookupEnglishWord(d.speakText) ||
+                  '';
+                const etymEligible =
+                  typeof d.etymologyEligible === 'boolean'
+                    ? d.etymologyEligible
+                    : isWordEtymologyEligible(lookupWord);
+                const hasDualPhonetics = Boolean(lookupWord && (d.phoneticUs || d.phoneticUk || d.phonetic));
+                const activeAccent: 'en-US' | 'en-GB' | null =
+                  speakingKey === `explain-accent-en-US-${lookupWord}`
+                    ? 'en-US'
+                    : speakingKey === `explain-accent-en-GB-${lookupWord}`
+                      ? 'en-GB'
+                      : null;
+
+                return (
+                  <>
+                    {/* Top Expression + US-first Clickable Dual Phonetics */}
+                    {(d.alignedSpan || hasDualPhonetics) && (
+                      <div className="liquid-well rounded-xl px-3 py-2 space-y-1.5">
+                        {d.alignedSpan && (
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="text-[10.5px] uppercase tracking-wider text-slate-400 block">
+                                {explainCard.standaloneWord
+                                  ? '核心中文对应义'
+                                  : explainCard.side === 'target'
+                                    ? '对应原文表达（左侧已高亮）'
+                                    : '对应译文表达（右侧已高亮）'}
+                              </span>
+                              <div className="flex items-baseline gap-2 flex-wrap mt-0.5">
+                                <span className="font-semibold text-[13.5px] text-slate-950 dark:text-white">
+                                  {d.alignedSpan}
+                                </span>
+                                {!hasDualPhonetics && d.phonetic && (
+                                  <span className="text-[11.5px] text-slate-500 dark:text-slate-400 font-mono">
+                                    {d.phonetic}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSpeakText(
+                                  d.speakText || d.alignedSpan,
+                                  d.speakLang || 'en-US',
+                                  `explain-aligned-${d.alignedSpan}`,
+                                )
+                              }
+                              title="朗读对应表达"
+                              className={`w-8 h-8 rounded-xl inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                                speakingKey === `explain-aligned-${d.alignedSpan}`
+                                  ? 'bg-[#0071e3] text-white'
+                                  : 'liquid-btn-glass text-[#0071e3] dark:text-[#4ea5ff]'
+                              }`}
+                            >
+                              <Volume2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
+                        {hasDualPhonetics && (
+                          <PhoneticAccentStrip
+                            word={lookupWord}
+                            phoneticUs={d.phoneticUs}
+                            phoneticUk={d.phoneticUk}
+                            fallbackPhonetic={d.phonetic}
+                            activeAccent={activeAccent}
+                            onSpeakAccent={(w, accent) =>
+                              onSpeakText(w, accent, `explain-accent-${accent}-${w}`)
+                            }
+                          />
                         )}
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onSpeakText(
-                          explainCard.data!.speakText || explainCard.data!.alignedSpan,
-                          explainCard.data!.speakLang || 'en-US',
-                          `explain-aligned-${explainCard.data!.alignedSpan}`,
-                        )
-                      }
-                      title="朗读对应表达"
-                      className={`w-8 h-8 rounded-xl inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
-                        speakingKey === `explain-aligned-${explainCard.data.alignedSpan}`
-                          ? 'bg-[#0071e3] text-white'
-                          : 'liquid-btn-glass text-[#0071e3] dark:text-[#4ea5ff]'
-                      }`}
-                    >
-                      <Volume2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                )}
+                    )}
 
-                {/* Contextual Deep Meaning */}
-                <div>
-                  <div className="text-[11px] font-semibold text-slate-400 dark:text-slate-500 mb-1">
-                    语境深度释义
-                  </div>
+                    {/* Collapsible Etymology & Cognates — AT TOP right below phonetics, BEFORE 语境深度释义 */}
+                    {lookupWord && etymEligible && (
+                      <WordEtymologyBlock
+                        word={lookupWord}
+                        eligible={etymEligible}
+                        expanded={etymologyExpanded}
+                        loading={etymologyLoading}
+                        etymology={d.etymology ?? null}
+                        onToggleExpand={handleToggleExplainEtymology}
+                        onSelectCognate={handleJumpExplainCognate}
+                        variant="reader"
+                      />
+                    )}
+
+                    {/* Contextual Deep Meaning */}
+                    <div>
+                      <div className="text-[11px] font-semibold text-slate-400 dark:text-slate-500 mb-1">
+                        {explainCard.standaloneWord ? '核心释义' : '语境深度释义'}
+                      </div>
                   <p className="text-slate-800 dark:text-slate-100 leading-relaxed">
                     {explainCard.data.contextualMeaning}
                   </p>
@@ -1947,7 +2210,9 @@ export const DocumentReader = React.memo(function DocumentReader({
                     ))}
                   </div>
                 )}
-              </>
+                  </>
+                );
+              })()
             ) : null}
           </div>
 

@@ -1,16 +1,18 @@
-# Lumina Translate Chrome 扩展
+# Lumina Translate Chrome Extension (v1.5.0)
 
-极简苹果水晶风格划词翻译插件（Manifest V3），支持 **Gemini / DeepSeek / Qwen / 有道翻译**，以及 **Google Cloud Text-to-Speech** 原文与译文自然语音朗读。
+轻量清晰的 Chrome 划词与双语文档翻译插件（Manifest V3），内置免配置 **必应翻译 / Google 翻译**，同时支持 **DeepSeek / 有道翻译 / Gemini / Qwen** 引擎，以及 **Google Cloud TTS / Gemini-TTS / 系统语音自动降级** 朗读。
 
-## 安装步骤
-
-1. 将 `Lumina-Translate-Extension.zip` 解压到一个独立的本地文件夹（解压后的文件夹内直接包含 `manifest.json`）。
+## 安装步骤（30 秒）
+1. 将本压缩包完整解压到一个固定文件夹。
 2. 在 Chrome 地址栏打开 `chrome://extensions/`。
-3. 打开右上角的「开发者模式」。
-4. 点击左上角「加载已解压的扩展程序」，选中刚才解压出来的文件夹（即包含 `manifest.json` 的目录）。
-5. 点击浏览器右上角 Lumina 图标 → 设置齿轮，配置你的大模型 API Key / 有道应用 ID 与应用密钥，以及 Google Cloud Text-to-Speech Service Account `.json` 密钥文件（或 API Key），并可一键测试连通与中英文朗读。
+3. 打开右上角的 **开发者模式**。
+4. 点击 **加载已解压的扩展程序**，选中刚解压出的文件夹。
+5. 扩展自带免配置 **必应翻译** 与 **Google 翻译**，安装即可使用；如需使用 DeepSeek / 有道 / Gemini / Qwen 或云端语音，点击插件图标 -> 右上角齿轮进入 **设置页** 填入对应 API Key 即可。
 
-## 快捷键
-
-- `Alt + T`：立即翻译当前选中的文本
-- `Esc`：关闭悬浮翻译卡片
+## 主要功能
+- **免配置免费翻译**：内置必应翻译与 Google 翻译；当 Google 超过 4.5 秒无法直连时，自动静默切换必应翻译并在卡片角落轻量提示。
+- **六引擎快捷切换**：划词浮窗底部固定显示 `DeepSeek · 有道 · 必应` 与 `更多 ▾`，支持鼠标点选或键盘 `1–6` 快速切换。
+- **单英语词双音标 + 词根词缀记忆法**：网页划词单个英语单词与文档精读浮窗均自动显示 **美音 / 英音** 双音标（美音优先，点击即播对应口音）与单行折叠「词根词缀记忆法」（记忆展开状态、折叠时严格零额外 AI Token、点击同根词原地跳转并支持 `Alt+←` 返回）。
+- **本地双语文档精读**：支持拖拽或选择本地 PDF、Word (`.docx`) 与 TXT / Markdown 文件，纯本地离线解析，左右分栏逐句对齐、双向联动高亮、右侧划词深度精讲与独立悬浮窗。
+- **中 / 美 / 英三语音色与自动降级**：支持 Google Cloud TTS（Chirp 3: HD，`cmn-CN` + `en-US` + `en-GB` 三语无缝混读）与 Gemini-TTS；未配置云端语音或网络异常时自动降级使用浏览器系统语音。
+- **独立弹窗与无痛更新**：点击扩展图标弹出无边框快译面板；设置页支持一键导出/导入 JSON 备份。

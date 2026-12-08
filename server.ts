@@ -684,10 +684,35 @@ interface CachedTranslationPayload {
   fallbackNotice?: string;
 }
 
+interface WordMorphemePartPayload {
+  part: string;
+  kind: 'prefix' | 'root' | 'suffix';
+  meaning: string;
+}
+
+interface WordCognatePayload {
+  word: string;
+  gloss: string;
+}
+
+interface WordEtymologyPayload {
+  hasEtymology: boolean;
+  summary: string;
+  parts: WordMorphemePartPayload[];
+  mnemonic: string;
+  cognates: WordCognatePayload[];
+  source?: 'ai' | 'local';
+}
+
 interface DeepExplainPayload {
   word: string;
   alignedSpan: string;
   phonetic: string;
+  phoneticUk?: string;
+  phoneticUs?: string;
+  lookupWord?: string;
+  etymologyEligible?: boolean;
+  etymology?: WordEtymologyPayload | null;
   partOfSpeech: string;
   contextualMeaning: string;
   nuance: string;
@@ -700,6 +725,667 @@ interface DeepExplainPayload {
 
 const explainCache = new LruCache<DeepExplainPayload>(80, 30 * 60_000);
 const inFlightExplain = new Map<string, Promise<DeepExplainPayload>>();
+const wordPhoneticCache = new LruCache<{ phoneticUk: string; phoneticUs: string }>(600, 24 * 60 * 60_000);
+const inFlightWordPhonetic = new Map<string, Promise<{ phoneticUk: string; phoneticUs: string }>>();
+const wordEtymologyCache = new LruCache<WordEtymologyPayload>(400, 24 * 60 * 60_000);
+const inFlightWordEtymology = new Map<string, Promise<WordEtymologyPayload>>();
+
+function extractLookupEnglishWordServer(raw: string): string | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .trim()
+    .replace(/^[\s"'“”‘’()[\]{}<>,.;:!?—–·]+|[\s"'“”‘’()[\]{}<>,.;:!?—–·]+$/g, '');
+  if (!cleaned || /\s/.test(cleaned)) return null;
+  if (!/^[A-Za-z][A-Za-z'-]{1,34}$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+function isWordEtymologyEligibleServer(word: string | null | undefined): boolean {
+  if (!word) return false;
+  if (word.length < 3) return false;
+  if (/^[A-Z]{2,6}$/.test(word)) return false;
+  return true;
+}
+
+function normalizePhoneticSlash(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const firstVariant = raw.split(/[;,|]/)[0]?.trim() || '';
+  const inner = firstVariant.replace(/^\/+|\/+$/g, '').replace(/^\[+|\]+$/g, '').trim();
+  if (!inner || inner.length > 48) return '';
+  return `/${inner}/`;
+}
+
+async function fetchDualPhonetics(word: string): Promise<{ phoneticUk: string; phoneticUs: string }> {
+  const key = word.toLowerCase();
+  const cached = wordPhoneticCache.get(key);
+  if (cached) return cached;
+  const existing = inFlightWordPhonetic.get(key);
+  if (existing) return existing;
+
+  const task = (async () => {
+    let phoneticUk = '';
+    let phoneticUs = '';
+
+    // 1. Primary: Youdao public dictionary JSON API (fast, domestic-friendly, 0 key, 0 AI tokens)
+    try {
+      const ydUrl = `https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q=${encodeURIComponent(key)}&le=en`;
+      const resp = await fetchWithTimeout(
+        ydUrl,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'Mozilla/5.0 (compatible; LuminaTranslate/1.5)',
+          },
+        },
+        2800,
+      );
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          ec?: { word?: { ukphone?: string; usphone?: string; phone?: string } | Array<{ ukphone?: string; usphone?: string; phone?: string }> };
+          simple?: { word?: Array<{ ukphone?: string; usphone?: string; phone?: string }> };
+        };
+        const ecWordRaw = data?.ec?.word;
+        const ecWord = Array.isArray(ecWordRaw) ? ecWordRaw[0] : ecWordRaw;
+        const simpleWord = Array.isArray(data?.simple?.word) ? data.simple.word[0] : undefined;
+        phoneticUk = normalizePhoneticSlash(ecWord?.ukphone || simpleWord?.ukphone || ecWord?.phone || '');
+        phoneticUs = normalizePhoneticSlash(ecWord?.usphone || simpleWord?.usphone || ecWord?.phone || '');
+      }
+    } catch {
+      // fall through to secondary dictionary
+    }
+
+    // 2. Secondary fallback: Free Dictionary API (0 key, 0 AI tokens)
+    if (!phoneticUk || !phoneticUs) {
+      try {
+        const dictUrl = `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(key)}`;
+        const resp = await fetchWithTimeout(dictUrl, { method: 'GET', headers: { Accept: 'application/json' } }, 2800);
+        if (resp.ok) {
+          const entries = (await resp.json()) as Array<{
+            phonetic?: string;
+            phonetics?: Array<{ text?: string; audio?: string }>;
+          }>;
+          const first = Array.isArray(entries) ? entries[0] : undefined;
+          const list = Array.isArray(first?.phonetics) ? first.phonetics : [];
+          for (const p of list) {
+            const norm = normalizePhoneticSlash(p?.text);
+            if (!norm) continue;
+            const audio = String(p?.audio || '').toLowerCase();
+            if (!phoneticUk && (audio.includes('-uk') || audio.includes('-gb'))) {
+              phoneticUk = norm;
+            } else if (!phoneticUs && audio.includes('-us')) {
+              phoneticUs = norm;
+            }
+          }
+          const generic = normalizePhoneticSlash(first?.phonetic || list.find((p) => p?.text)?.text || '');
+          if (!phoneticUk && generic) phoneticUk = generic;
+          if (!phoneticUs && generic) phoneticUs = generic;
+        }
+      } catch {
+        // silent fallback
+      }
+    }
+
+    if (phoneticUk && !phoneticUs) phoneticUs = phoneticUk;
+    if (phoneticUs && !phoneticUk) phoneticUk = phoneticUs;
+
+    const result = { phoneticUk, phoneticUs };
+    wordPhoneticCache.set(key, result);
+    return result;
+  })();
+
+  inFlightWordPhonetic.set(key, task);
+  try {
+    return await task;
+  } finally {
+    inFlightWordPhonetic.delete(key);
+  }
+}
+
+const OFFLINE_PREFIXES: ReadonlyArray<{ affix: string; meaning: string }> = [
+  { affix: 'counter', meaning: '反、相对' },
+  { affix: 'inter', meaning: '在……之间、相互' },
+  { affix: 'trans', meaning: '跨越、转换' },
+  { affix: 'super', meaning: '超、在……之上' },
+  { affix: 'under', meaning: '在……之下、不足' },
+  { affix: 'micro', meaning: '微小' },
+  { affix: 'macro', meaning: '宏观、大' },
+  { affix: 'multi', meaning: '多' },
+  { affix: 'extra', meaning: '超出、额外' },
+  { affix: 'hyper', meaning: '过度、超' },
+  { affix: 'infra', meaning: '在……之下' },
+  { affix: 'intra', meaning: '在……之内' },
+  { affix: 'anti', meaning: '反、抗' },
+  { affix: 'auto', meaning: '自动、自身' },
+  { affix: 'over', meaning: '过度、在……上' },
+  { affix: 'post', meaning: '在……之后' },
+  { affix: 'semi', meaning: '半' },
+  { affix: 'tele', meaning: '远距离' },
+  { affix: 'mono', meaning: '单一' },
+  { affix: 'poly', meaning: '多' },
+  { affix: 'fore', meaning: '预先、在前' },
+  { affix: 'sub', meaning: '在……之下、次级' },
+  { affix: 'pre', meaning: '预先、在……之前' },
+  { affix: 'pro', meaning: '向前、支持' },
+  { affix: 'per', meaning: '贯穿、彻底' },
+  { affix: 'dis', meaning: '否定、分离' },
+  { affix: 'mis', meaning: '错误' },
+  { affix: 'non', meaning: '非、无' },
+  { affix: 'out', meaning: '超出、向外' },
+  { affix: 'con', meaning: '共同、加强' },
+  { affix: 'com', meaning: '共同、加强' },
+  { affix: 'col', meaning: '共同' },
+  { affix: 'sym', meaning: '共同、相同' },
+  { affix: 'syn', meaning: '共同、同步' },
+  { affix: 'bio', meaning: '生命' },
+  { affix: 're', meaning: '再、回' },
+  { affix: 'un', meaning: '不、相反' },
+  { affix: 'de', meaning: '向下、去除' },
+  { affix: 'ex', meaning: '向外、前任' },
+  { affix: 'in', meaning: '向内、否定' },
+  { affix: 'im', meaning: '向内、否定' },
+  { affix: 'co', meaning: '共同' },
+];
+
+const OFFLINE_SUFFIXES: ReadonlyArray<{ affix: string; meaning: string }> = [
+  { affix: 'ation', meaning: '名词后缀（过程/状态）' },
+  { affix: 'ition', meaning: '名词后缀（行为/结果）' },
+  { affix: 'ment', meaning: '名词后缀（行为/结果）' },
+  { affix: 'ness', meaning: '名词后缀（性质/状态）' },
+  { affix: 'tion', meaning: '名词后缀（动作/状态）' },
+  { affix: 'sion', meaning: '名词后缀（动作/状态）' },
+  { affix: 'able', meaning: '形容词后缀（可……的）' },
+  { affix: 'ible', meaning: '形容词后缀（可……的）' },
+  { affix: 'ious', meaning: '形容词后缀（充满……的）' },
+  { affix: 'eous', meaning: '形容词后缀（具有……性质）' },
+  { affix: 'less', meaning: '形容词后缀（无……的）' },
+  { affix: 'ical', meaning: '形容词后缀（……学的）' },
+  { affix: 'ance', meaning: '名词后缀（状态/性质）' },
+  { affix: 'ence', meaning: '名词后缀（状态/性质）' },
+  { affix: 'ship', meaning: '名词后缀（关系/身份）' },
+  { affix: 'ward', meaning: '方向副词/形容词后缀' },
+  { affix: 'ity', meaning: '名词后缀（性质）' },
+  { affix: 'ial', meaning: '形容词后缀（属于……的）' },
+  { affix: 'ive', meaning: '形容词后缀（具有……倾向）' },
+  { affix: 'ous', meaning: '形容词后缀（……的）' },
+  { affix: 'ful', meaning: '形容词后缀（充满……的）' },
+  { affix: 'ize', meaning: '动词后缀（使……化）' },
+  { affix: 'ise', meaning: '动词后缀（使……化）' },
+  { affix: 'ify', meaning: '动词后缀（使成为）' },
+  { affix: 'ate', meaning: '动词/形容词后缀' },
+  { affix: 'ist', meaning: '名词后缀（……者）' },
+  { affix: 'ism', meaning: '名词后缀（主义/现象）' },
+  { affix: 'ant', meaning: '形容词/名词后缀' },
+  { affix: 'ent', meaning: '形容词/名词后缀' },
+  { affix: 'ary', meaning: '形容词/名词后缀' },
+  { affix: 'ory', meaning: '形容词/名词后缀' },
+  { affix: 'al', meaning: '形容词/名词后缀' },
+  { affix: 'ic', meaning: '形容词后缀' },
+  { affix: 'er', meaning: '名词后缀（人/物）' },
+  { affix: 'or', meaning: '名词后缀（人/物）' },
+  { affix: 'ly', meaning: '副词后缀（……地）' },
+];
+
+const OFFLINE_ROOTS: ReadonlyArray<{
+  patterns: string[];
+  label: string;
+  meaning: string;
+  cognates: Array<{ word: string; gloss: string }>;
+}> = [
+  {
+    patterns: ['stant', 'stat', 'sist', 'stan'],
+    label: 'stant / sta',
+    meaning: '站立、确立',
+    cognates: [
+      { word: 'substance', gloss: '实质、物质' },
+      { word: 'constant', gloss: '恒定的' },
+      { word: 'distant', gloss: '遥远的' },
+    ],
+  },
+  {
+    patterns: ['struct'],
+    label: 'struct',
+    meaning: '建造、构筑',
+    cognates: [
+      { word: 'structure', gloss: '结构' },
+      { word: 'construct', gloss: '构建' },
+      { word: 'infrastructure', gloss: '基础设施' },
+    ],
+  },
+  {
+    patterns: ['spect', 'spic'],
+    label: 'spect',
+    meaning: '看、观察',
+    cognates: [
+      { word: 'perspective', gloss: '视角' },
+      { word: 'inspect', gloss: '检查' },
+      { word: 'respect', gloss: '尊重' },
+    ],
+  },
+  {
+    patterns: ['tract'],
+    label: 'tract',
+    meaning: '拉、牵引',
+    cognates: [
+      { word: 'abstract', gloss: '抽象的' },
+      { word: 'extract', gloss: '提取' },
+      { word: 'contract', gloss: '契约、收缩' },
+    ],
+  },
+  {
+    patterns: ['duct', 'duc'],
+    label: 'duc / duct',
+    meaning: '引导、带来',
+    cognates: [
+      { word: 'introduce', gloss: '引入' },
+      { word: 'conduct', gloss: '传导、执行' },
+      { word: 'deduce', gloss: '推断' },
+    ],
+  },
+  {
+    patterns: ['port'],
+    label: 'port',
+    meaning: '搬运、携带',
+    cognates: [
+      { word: 'transport', gloss: '运输' },
+      { word: 'portable', gloss: '便携的' },
+      { word: 'export', gloss: '导出、出口' },
+    ],
+  },
+  {
+    patterns: ['ject'],
+    label: 'ject',
+    meaning: '投掷、发射',
+    cognates: [
+      { word: 'project', gloss: '投射、项目' },
+      { word: 'inject', gloss: '注入' },
+      { word: 'reject', gloss: '拒绝' },
+    ],
+  },
+  {
+    patterns: ['mit', 'miss'],
+    label: 'mit / miss',
+    meaning: '发送、派出',
+    cognates: [
+      { word: 'transmit', gloss: '传输' },
+      { word: 'submit', gloss: '提交' },
+      { word: 'permission', gloss: '许可' },
+    ],
+  },
+  {
+    patterns: ['form'],
+    label: 'form',
+    meaning: '形状、形成',
+    cognates: [
+      { word: 'transform', gloss: '转换' },
+      { word: 'perform', gloss: '执行、表现' },
+      { word: 'inform', gloss: '通知' },
+    ],
+  },
+  {
+    patterns: ['cept', 'cap', 'cip'],
+    label: 'cept / cap',
+    meaning: '拿、抓取、领会',
+    cognates: [
+      { word: 'concept', gloss: '概念' },
+      { word: 'perceive', gloss: '感知' },
+      { word: 'capture', gloss: '捕获' },
+    ],
+  },
+  {
+    patterns: ['vers', 'vert'],
+    label: 'vers / vert',
+    meaning: '转、改变方向',
+    cognates: [
+      { word: 'convert', gloss: '转换' },
+      { word: 'reverse', gloss: '反转' },
+      { word: 'diverse', gloss: '多样的' },
+    ],
+  },
+  {
+    patterns: ['press'],
+    label: 'press',
+    meaning: '压、按',
+    cognates: [
+      { word: 'compress', gloss: '压缩' },
+      { word: 'express', gloss: '表达' },
+      { word: 'impress', gloss: '留下印象' },
+    ],
+  },
+  {
+    patterns: ['scrib', 'script'],
+    label: 'scrib / script',
+    meaning: '写、记录',
+    cognates: [
+      { word: 'describe', gloss: '描述' },
+      { word: 'subscribe', gloss: '订阅' },
+      { word: 'transcript', gloss: '文字稿' },
+    ],
+  },
+  {
+    patterns: ['dict'],
+    label: 'dict',
+    meaning: '说、断言',
+    cognates: [
+      { word: 'predict', gloss: '预测' },
+      { word: 'contradict', gloss: '矛盾' },
+      { word: 'verdict', gloss: '裁决' },
+    ],
+  },
+  {
+    patterns: ['vis', 'vid'],
+    label: 'vis / vid',
+    meaning: '看、可见',
+    cognates: [
+      { word: 'visual', gloss: '视觉的' },
+      { word: 'visible', gloss: '可见的' },
+      { word: 'evidence', gloss: '证据' },
+    ],
+  },
+  {
+    patterns: ['fer'],
+    label: 'fer',
+    meaning: '带来、承载',
+    cognates: [
+      { word: 'transfer', gloss: '转移' },
+      { word: 'prefer', gloss: '偏好' },
+      { word: 'infer', gloss: '推断' },
+    ],
+  },
+  {
+    patterns: ['pos', 'pon'],
+    label: 'pos / pon',
+    meaning: '放置',
+    cognates: [
+      { word: 'compose', gloss: '组成' },
+      { word: 'expose', gloss: '暴露' },
+      { word: 'component', gloss: '组件' },
+    ],
+  },
+  {
+    patterns: ['tain', 'ten', 'tin'],
+    label: 'tain / ten',
+    meaning: '握住、保持',
+    cognates: [
+      { word: 'contain', gloss: '包含' },
+      { word: 'maintain', gloss: '维持' },
+      { word: 'retain', gloss: '保留' },
+    ],
+  },
+  {
+    patterns: ['fact', 'fect', 'fic'],
+    label: 'fact / fect',
+    meaning: '做、制造',
+    cognates: [
+      { word: 'effective', gloss: '有效的' },
+      { word: 'artifact', gloss: '制品' },
+      { word: 'efficient', gloss: '高效的' },
+    ],
+  },
+  {
+    patterns: ['grad', 'gress'],
+    label: 'grad / gress',
+    meaning: '步、走',
+    cognates: [
+      { word: 'progress', gloss: '进展' },
+      { word: 'upgrade', gloss: '升级' },
+      { word: 'gradual', gloss: '渐进的' },
+    ],
+  },
+  {
+    patterns: ['graph', 'gram'],
+    label: 'graph / gram',
+    meaning: '写、画、记录',
+    cognates: [
+      { word: 'paragraph', gloss: '段落' },
+      { word: 'diagram', gloss: '图表' },
+      { word: 'typography', gloss: '排版' },
+    ],
+  },
+  {
+    patterns: ['chron'],
+    label: 'chron',
+    meaning: '时间',
+    cognates: [
+      { word: 'synchronous', gloss: '同步的' },
+      { word: 'chronic', gloss: '长期的' },
+      { word: 'chronology', gloss: '时间线' },
+    ],
+  },
+  {
+    patterns: ['rupt'],
+    label: 'rupt',
+    meaning: '破、断裂',
+    cognates: [
+      { word: 'interrupt', gloss: '打断' },
+      { word: 'disrupt', gloss: '颠覆、扰乱' },
+      { word: 'corrupt', gloss: '损坏' },
+    ],
+  },
+  {
+    patterns: ['solv', 'solut'],
+    label: 'solv / solut',
+    meaning: '松开、解决',
+    cognates: [
+      { word: 'resolve', gloss: '解析、解决' },
+      { word: 'solution', gloss: '方案' },
+      { word: 'absolute', gloss: '绝对的' },
+    ],
+  },
+];
+
+function analyzeOfflineEtymology(word: string): WordEtymologyPayload {
+  const lower = word.toLowerCase();
+  if (!isWordEtymologyEligibleServer(word) || lower.length < 5) {
+    return { hasEtymology: false, summary: '', parts: [], mnemonic: '', cognates: [], source: 'local' };
+  }
+
+  let stem = lower;
+  let matchedPrefix: { affix: string; meaning: string } | null = null;
+  let matchedSuffix: { affix: string; meaning: string } | null = null;
+
+  for (const p of OFFLINE_PREFIXES) {
+    if (stem.startsWith(p.affix) && stem.length - p.affix.length >= 3) {
+      matchedPrefix = p;
+      stem = stem.slice(p.affix.length);
+      break;
+    }
+  }
+
+  for (const s of OFFLINE_SUFFIXES) {
+    if (stem.endsWith(s.affix) && stem.length - s.affix.length >= 3) {
+      matchedSuffix = s;
+      stem = stem.slice(0, stem.length - s.affix.length);
+      break;
+    }
+  }
+
+  const matchedRoot = OFFLINE_ROOTS.find((r) => r.patterns.some((pat) => stem.includes(pat) || lower.includes(pat)));
+  const parts: WordMorphemePartPayload[] = [];
+  if (matchedPrefix) {
+    parts.push({ part: `${matchedPrefix.affix}-`, kind: 'prefix', meaning: matchedPrefix.meaning });
+  }
+  if (matchedRoot) {
+    parts.push({ part: stem || matchedRoot.label, kind: 'root', meaning: matchedRoot.meaning });
+  } else if (matchedPrefix || matchedSuffix) {
+    parts.push({ part: stem, kind: 'root', meaning: '核心词干' });
+  }
+  if (matchedSuffix) {
+    parts.push({ part: `-${matchedSuffix.affix}`, kind: 'suffix', meaning: matchedSuffix.meaning });
+  }
+
+  if (parts.length < 2 && !matchedRoot) {
+    return { hasEtymology: false, summary: '', parts: [], mnemonic: '', cognates: [], source: 'local' };
+  }
+
+  const summary = parts.map((p) => p.part).join(' + ');
+  const mnemonic = matchedRoot
+    ? `围绕核心词根「${matchedRoot.label}（${matchedRoot.meaning}）」${matchedPrefix ? `加上前缀 ${matchedPrefix.affix}-（${matchedPrefix.meaning}）` : ''}${matchedSuffix ? `与后缀 -${matchedSuffix.affix}` : ''}构词理解更牢。`
+    : `拆分为「${parts.map((p) => `${p.part}（${p.meaning}）`).join(' + ')}」，按词缀方向记忆词义。`;
+  const cognates = (matchedRoot?.cognates || []).filter((c) => c.word.toLowerCase() !== lower).slice(0, 3);
+
+  return {
+    hasEtymology: true,
+    summary,
+    parts,
+    mnemonic,
+    cognates,
+    source: 'local',
+  };
+}
+
+function sanitizeEtymologyPayload(
+  raw: unknown,
+  currentWord: string,
+  source: 'ai' | 'local' = 'ai',
+): WordEtymologyPayload {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const rawParts = Array.isArray(obj.parts) ? obj.parts : [];
+  const parts: WordMorphemePartPayload[] = rawParts
+    .slice(0, 5)
+    .map((item) => {
+      const p = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+      const kindRaw = String(p.kind || '').toLowerCase();
+      const kind: 'prefix' | 'root' | 'suffix' =
+        kindRaw === 'prefix' ? 'prefix' : kindRaw === 'suffix' ? 'suffix' : 'root';
+      return {
+        part: typeof p.part === 'string' ? p.part.trim().slice(0, 24) : '',
+        kind,
+        meaning: typeof p.meaning === 'string' ? p.meaning.trim().slice(0, 28) : '',
+      };
+    })
+    .filter((p) => p.part);
+
+  const curLower = currentWord.toLowerCase();
+  const rawCognates = Array.isArray(obj.cognates) ? obj.cognates : [];
+  const seen = new Set<string>([curLower]);
+  const cognates: WordCognatePayload[] = [];
+  for (const item of rawCognates) {
+    if (cognates.length >= 4) break;
+    const c = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+    const w = extractLookupEnglishWordServer(typeof c.word === 'string' ? c.word : '');
+    if (!w || seen.has(w.toLowerCase())) continue;
+    seen.add(w.toLowerCase());
+    cognates.push({
+      word: w,
+      gloss: typeof c.gloss === 'string' ? c.gloss.trim().slice(0, 20) : '',
+    });
+  }
+
+  const mnemonic = typeof obj.mnemonic === 'string' ? obj.mnemonic.trim().slice(0, 120) : '';
+  const summary =
+    typeof obj.summary === 'string' && obj.summary.trim()
+      ? obj.summary.trim().slice(0, 64)
+      : parts.map((p) => p.part).join(' + ');
+  const hasExplicitFalse = obj.hasEtymology === false;
+  const hasEtymology = !hasExplicitFalse && (parts.length > 0 || Boolean(mnemonic));
+
+  return {
+    hasEtymology,
+    summary: hasEtymology ? summary : '',
+    parts: hasEtymology ? parts : [],
+    mnemonic: hasEtymology ? mnemonic : '',
+    cognates: hasEtymology ? cognates : [],
+    source,
+  };
+}
+
+function pickAvailableServerLlm(requestedProvider: ServerProvider): 'gemini' | 'deepseek' | 'qwen' | null {
+  let provider: 'gemini' | 'deepseek' | 'qwen' | null =
+    requestedProvider === 'youdao' || requestedProvider === 'bing' || requestedProvider === 'google'
+      ? process.env.DEEPSEEK_API_KEY?.trim()
+        ? 'deepseek'
+        : process.env.GEMINI_API_KEY
+          ? 'gemini'
+          : process.env.QWEN_API_KEY?.trim()
+            ? 'qwen'
+            : null
+      : requestedProvider;
+  if (provider === 'deepseek' && !process.env.DEEPSEEK_API_KEY?.trim()) {
+    provider = process.env.GEMINI_API_KEY ? 'gemini' : process.env.QWEN_API_KEY?.trim() ? 'qwen' : null;
+  } else if (provider === 'qwen' && !process.env.QWEN_API_KEY?.trim()) {
+    provider = process.env.GEMINI_API_KEY ? 'gemini' : process.env.DEEPSEEK_API_KEY?.trim() ? 'deepseek' : null;
+  } else if (provider === 'gemini' && !process.env.GEMINI_API_KEY) {
+    provider = process.env.DEEPSEEK_API_KEY?.trim() ? 'deepseek' : process.env.QWEN_API_KEY?.trim() ? 'qwen' : null;
+  }
+  return provider;
+}
+
+async function fetchWordEtymology(params: {
+  word: string;
+  requestedProvider: ServerProvider;
+  model?: unknown;
+  endpoint?: unknown;
+}): Promise<WordEtymologyPayload> {
+  const key = params.word.toLowerCase();
+  const cached = wordEtymologyCache.get(key);
+  if (cached) return cached;
+  const existing = inFlightWordEtymology.get(key);
+  if (existing) return existing;
+
+  const task = (async (): Promise<WordEtymologyPayload> => {
+    if (!isWordEtymologyEligibleServer(params.word)) {
+      const empty: WordEtymologyPayload = { hasEtymology: false, summary: '', parts: [], mnemonic: '', cognates: [], source: 'local' };
+      wordEtymologyCache.set(key, empty);
+      return empty;
+    }
+
+    const llmProvider = pickAvailableServerLlm(params.requestedProvider);
+    if (!llmProvider) {
+      const local = analyzeOfflineEtymology(params.word);
+      wordEtymologyCache.set(key, local);
+      return local;
+    }
+
+    const sanitizedModel =
+      llmProvider === 'gemini'
+        ? sanitizeModelId('gemini', llmProvider === params.requestedProvider ? params.model : undefined, 'gemini-3.1-flash-lite')
+        : llmProvider === 'deepseek'
+          ? sanitizeModelId('deepseek', llmProvider === params.requestedProvider ? params.model : undefined, 'deepseek-flash')
+          : sanitizeModelId('qwen', llmProvider === params.requestedProvider ? params.model : undefined, 'qwen3.8-flash');
+    const endpointCheck = llmProvider === 'gemini' ? null : resolveSafeServerEndpoint(llmProvider, params.endpoint);
+
+    const systemContent = [
+      '你是英语词源与词根词缀专家。给定一个英文单词，请用极简 JSON 输出词根词缀拆解与记忆法（严格仅输出 JSON，禁止 Markdown 围栏）：',
+      '{',
+      '  "hasEtymology": true,',
+      '  "summary": "如 sub- + stant + -ial",',
+      '  "parts": [{"part":"sub-","kind":"prefix","meaning":"在下面"},{"part":"stant","kind":"root","meaning":"站立"},{"part":"-ial","kind":"suffix","meaning":"形容词后缀"}],',
+      '  "mnemonic": "1句凝练直观的词根联想记忆法（不超过45字）",',
+      '  "cognates": [{"word":"substance","gloss":"实质"},{"word":"constant","gloss":"恒定的"},{"word":"distant","gloss":"遥远的"}]',
+      '}',
+      '规则：若该词为无明显词根词缀拆解的极简基础词/专有名词，请将 hasEtymology 设为 false 并留空其余数组；绝不编造虚假词源；cognates 最多 3 个且不得包含原词。',
+    ].join('\n');
+
+    try {
+      const completion = await runLlmRawCompletion({
+        provider: llmProvider,
+        model: sanitizedModel,
+        endpointUrl: endpointCheck?.ok ? endpointCheck.url : '',
+        systemContent,
+        userContent: params.word,
+        deepseekThinking: 'disabled',
+        qwenThinking: 'disabled',
+        targetLang: 'zh-CN',
+      });
+      const parsed = extractJsonObjectFromLlm(completion.text);
+      const sanitized = parsed ? sanitizeEtymologyPayload(parsed, params.word, 'ai') : analyzeOfflineEtymology(params.word);
+      wordEtymologyCache.set(key, sanitized);
+      return sanitized;
+    } catch {
+      const local = analyzeOfflineEtymology(params.word);
+      wordEtymologyCache.set(key, local);
+      return local;
+    }
+  })();
+
+  inFlightWordEtymology.set(key, task);
+  try {
+    return await task;
+  } finally {
+    inFlightWordEtymology.delete(key);
+  }
+}
 
 function extractJsonArrayFromLlm(raw: string): Array<{ id?: string; t?: string; translation?: string }> | null {
   const cleaned = raw.replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
@@ -739,7 +1425,10 @@ async function runLlmRawCompletion(params: {
 }): Promise<{ text: string; usedModel: string }> {
   if (params.provider === 'gemini') {
     const requestedModel = params.model.replace(/:medium$/, '');
-    const candidates = [requestedModel, ...['gemini-3.1-flash-lite', 'gemini-4-hydrogen'].filter((m) => m !== requestedModel)];
+    const candidates = [
+      requestedModel,
+      ...['gemini-3.1-flash-lite', 'gemini-2.5-flash', 'gemini-4-hydrogen'].filter((m) => m !== requestedModel),
+    ];
     let lastError: unknown = null;
     for (const candidate of candidates) {
       try {
@@ -751,18 +1440,23 @@ async function runLlmRawCompletion(params: {
         } else if (candidate === 'gemini-4-hydrogen') {
           config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
         }
-        const response = await ai.models.generateContent({
-          model: candidate,
-          contents: params.userContent,
-          config,
-        });
+        const response = await Promise.race([
+          ai.models.generateContent({
+            model: candidate,
+            contents: params.userContent,
+            config,
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Gemini 请求超时 (503)')), 12_000),
+          ),
+        ]);
         const text = (response.text ?? '').trim();
         if (text) return { text, usedModel: candidate };
       } catch (err) {
         lastError = err;
         const msg = err instanceof Error ? err.message : String(err);
-        if (!/503|429|404|UNAVAILABLE|NOT_FOUND|RESOURCE_EXHAUSTED|high demand/i.test(msg)) throw err;
-        await new Promise((r) => setTimeout(r, 350));
+        if (!/503|429|404|UNAVAILABLE|NOT_FOUND|RESOURCE_EXHAUSTED|high demand|超时/i.test(msg)) throw err;
+        await new Promise((r) => setTimeout(r, 300));
       }
     }
     throw lastError instanceof Error ? lastError : new Error('Gemini 响应失败，请稍后重试。');
@@ -955,7 +1649,7 @@ function buildSystemInstruction(targetLang: string, style: string): string {
   ].join('\n');
 }
 
-// Pure Node PNG generator for crisp Apple Crystal Chrome Extension icons (no native deps)
+// Pure Node PNG generator for crisp Chrome Extension icons (no native deps)
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
@@ -1002,7 +1696,7 @@ function generateCrystalIconPng(size: number): Buffer {
       const nx = x / size;
       const ny = y / size;
 
-      // Apple Crystal luminous sapphire-ice gradient
+      // Luminous sapphire gradient for extension icon
       let r = 24 + nx * 36 + (1 - ny) * 32;
       let g = 112 + (1 - ny) * 58 + nx * 24;
       let b = 228 + (1 - ny) * 24;
@@ -1862,7 +2556,7 @@ async function startServer() {
         }
       } else {
         const systemContent = [
-          `你是一位顶级双语文档精翻专家。请将用户提供的句子 JSON 数组翻译为${targetLabel}（${styleHint}）。`,
+          `你是一位专业双语文档译者。请将用户提供的句子 JSON 数组翻译为${targetLabel}（${styleHint}）。`,
           '严格要求：',
           '1. 结合上下文保持同一段落内术语统一、行文连贯自然。',
           '2. 必须严格输出合法 JSON 数组，格式为 [{"id":"原id","t":"译文"}, ...]，条目数量与 id 必须与输入 100% 一一对应，禁止合并或遗漏任何句子。',
@@ -1942,6 +2636,54 @@ async function startServer() {
   });
 
   // Contextual deep explanation + opposite-pane aligned span extraction for bilingual document reading
+  app.post('/api/word-insights', async (req, res) => {
+    try {
+      const rawWord = typeof req.body?.word === 'string' ? req.body.word : '';
+      const lookupWord = extractLookupEnglishWordServer(rawWord);
+      if (!lookupWord) {
+        return res.json({
+          word: rawWord.trim(),
+          phoneticUk: '',
+          phoneticUs: '',
+          etymology: null,
+          etymologyEligible: false,
+          cached: false,
+        });
+      }
+
+      const includeEtymology = req.body?.includeEtymology === true;
+      const requestedProvider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'deepseek') as ServerProvider;
+      const etymologyEligible = isWordEtymologyEligibleServer(lookupWord);
+      const key = lookupWord.toLowerCase();
+
+      // Always fetch free UK/US dual phonetics (0 AI tokens).
+      // STRICT ZERO-TOKEN GUARD: Only invoke AI etymology when includeEtymology === true!
+      const [phonetics, etymology] = await Promise.all([
+        fetchDualPhonetics(lookupWord),
+        includeEtymology && etymologyEligible
+          ? fetchWordEtymology({
+              word: lookupWord,
+              requestedProvider,
+              model: req.body?.model,
+              endpoint: req.body?.endpoint,
+            })
+          : Promise.resolve(wordEtymologyCache.get(key) || null),
+      ]);
+
+      return res.json({
+        word: lookupWord,
+        phoneticUk: phonetics.phoneticUk,
+        phoneticUs: phonetics.phoneticUs,
+        etymology,
+        etymologyEligible,
+        cached: Boolean(wordPhoneticCache.get(key)),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '词源与音标获取失败';
+      return res.status(500).json({ error: message });
+    }
+  });
+
   app.post('/api/explain', async (req, res) => {
     try {
       const selectedText = typeof req.body?.selectedText === 'string' ? req.body.selectedText.trim().slice(0, 400) : '';
@@ -1952,6 +2694,8 @@ async function startServer() {
       const sentenceText = typeof req.body?.sentenceText === 'string' ? req.body.sentenceText.trim().slice(0, 1200) : '';
       const pairedSentenceText =
         typeof req.body?.pairedSentenceText === 'string' ? req.body.pairedSentenceText.trim().slice(0, 1200) : '';
+      const includeEtymology = req.body?.includeEtymology === true;
+      const standaloneWord = req.body?.standaloneWord === true;
 
       const requestedProvider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'gemini') as ServerProvider;
       // Contextual deep explanation prefers an LLM; if NMT (youdao/bing/google) or unconfigured key, use available LLM or zero-key free dictionary
@@ -1975,7 +2719,27 @@ async function startServer() {
 
       if (!provider) {
         const freeResult = await callFreeDictionaryExplain({ selectedText, side, pairedSentenceText });
-        return res.json({ ...freeResult, cached: false });
+        const lookupWord =
+          extractLookupEnglishWordServer(selectedText) ||
+          extractLookupEnglishWordServer(freeResult.alignedSpan) ||
+          extractLookupEnglishWordServer(freeResult.speakText);
+        const etymologyEligible = isWordEtymologyEligibleServer(lookupWord);
+        const phonetics = lookupWord ? await fetchDualPhonetics(lookupWord) : { phoneticUk: '', phoneticUs: '' };
+        const etymology =
+          lookupWord && etymologyEligible
+            ? includeEtymology
+              ? analyzeOfflineEtymology(lookupWord)
+              : wordEtymologyCache.get(lookupWord.toLowerCase()) || null
+            : null;
+        return res.json({
+          ...freeResult,
+          phoneticUk: phonetics.phoneticUk,
+          phoneticUs: phonetics.phoneticUs,
+          lookupWord: lookupWord || '',
+          etymologyEligible,
+          etymology,
+          cached: false,
+        });
       }
 
       const sanitizedModel =
@@ -1987,8 +2751,9 @@ async function startServer() {
       const deepseekThinking = sanitizeDeepSeekThinking(req.body?.deepseekThinking);
       const qwenThinking = sanitizeQwenThinking(req.body?.qwenThinking);
 
-      const cacheKey = `${provider}|${sanitizedModel}|${side}|${selectedText}|${sentenceText}|${pairedSentenceText}`;
-      const cached = explainCache.get(cacheKey);
+      const baseKey = `${provider}|${sanitizedModel}|${side}|${standaloneWord ? '1' : '0'}|${selectedText}|${sentenceText}|${pairedSentenceText}`;
+      const cacheKey = `${baseKey}|etym:${includeEtymology ? '1' : '0'}`;
+      const cached = explainCache.get(cacheKey) || (!includeEtymology ? explainCache.get(`${baseKey}|etym:1`) : undefined);
       if (cached) {
         return res.json({ ...cached, cached: true });
       }
@@ -2004,38 +2769,95 @@ async function startServer() {
       }
 
       const task = (async (): Promise<DeepExplainPayload> => {
-        const systemContent = [
-          '你是一位资深双语语言学与翻译精讲专家。用户正在左右双语对照阅读文档，并在其中一栏划选了一个词或短语。',
-          '请结合当前句子与对面栏对应的句子，给出精准、深刻、实用的语境精讲，并严格只输出一个合法 JSON 对象（禁止任何 Markdown 围栏或多余文字）：',
-          '{',
-          '  "word": "划选的词或短语",',
-          '  "alignedSpan": "必须是从对面栏对应句子(pairedSentence)中原样截取的最精确对应词或短语子串（保持大小写与原文完全一致，用于精确高亮；若实在找不到可留空）",',
-          '  "phonetic": "音标或拼音（优先给出英文对应词的 IPA 音标，例如 /ɪˈfem.ər.əl/）",',
-          '  "partOfSpeech": "词性及领域标签，例如 n. 名词 · 计算机架构 / adj. 形容词",',
-          '  "contextualMeaning": "结合当前上下文的详细中文释义，点明为什么此处这样翻译或表达（2-3句，清晰凝练）",',
-          '  "nuance": "细微语义辨析、地道搭配或词源/语域提示（1-2句）",',
-          '  "examples": [{"en": "简洁地道的英文例句", "zh": "对应中文译文"}],',
-          '  "speakText": "最适合朗读学习的短语（若划选为中文且有对应英文 alignedSpan，给出英文；否则给出划选内容）"',
-          '}',
-        ].join('\n');
+        const preLookupWord = extractLookupEnglishWordServer(selectedText);
+        // Kick off free dual phonetics in parallel if user directly selected a single English word (0 tokens)
+        const prePhoneticPromise = preLookupWord ? fetchDualPhonetics(preLookupWord) : null;
 
-        const userContent = JSON.stringify({
-          selectedText,
-          selectedSide: side === 'target' ? '译文栏（右侧）' : '原文栏（左侧）',
-          currentSentence: sentenceText,
-          pairedSentence: pairedSentenceText,
-        });
+        // STRICT ZERO-TOKEN GUARD: Only include etymology schema instructions when includeEtymology === true
+        const etymologyFieldLine = includeEtymology
+          ? '  "etymology": {"hasEtymology": true, "summary": "如 sub- + stant + -ial", "parts": [{"part":"sub-","kind":"prefix","meaning":"在下面"},{"part":"stant","kind":"root","meaning":"站立"},{"part":"-ial","kind":"suffix","meaning":"形容词后缀"}], "mnemonic": "1句凝练词根记忆法(<=45字)", "cognates": [{"word":"substance","gloss":"实质"},{"word":"constant","gloss":"恒定的"}]},（仅当目标英文为单个有构词规律的词时填写；短语/极简基础词请将 hasEtymology 设为 false 并留空数组，cognates 最多3个且不含原词）'
+          : '';
 
-        const completion = await runLlmRawCompletion({
-          provider,
-          model: sanitizedModel,
-          endpointUrl: endpointCheck?.url || '',
-          systemContent,
-          userContent,
-          deepseekThinking,
-          qwenThinking,
-          targetLang: 'zh-CN',
-        });
+        const systemContent = standaloneWord
+          ? [
+              '你是一位资深双语词汇与语言学精讲专家。用户点击了一个英文同根词，希望快速查看该词的核心释义、用法辨析与例句。',
+              '请严格只输出一个合法 JSON 对象（禁止任何 Markdown 围栏或多余文字）：',
+              '{',
+              '  "word": "该英文单词",',
+              '  "alignedSpan": "最贴切的1-3字中文核心义",',
+              '  "phonetic": "该词的 IPA 音标，例如 /ˈsʌb.stəns/",',
+              '  "partOfSpeech": "词性标签，例如 n. 名词 / adj. 形容词",',
+              '  "contextualMeaning": "该词最核心与高频的中文释义（1-2句，清晰凝练）",',
+              '  "nuance": "高频搭配、语域或与同根词之间的语义区别（1-2句）",',
+              '  "examples": [{"en": "简洁地道的英文例句", "zh": "对应中文译文"}],',
+              ...(etymologyFieldLine ? [etymologyFieldLine] : []),
+              '  "speakText": "该英文单词"',
+              '}',
+            ].join('\n')
+          : [
+              '你是一位资深双语语言学与翻译精讲专家。用户正在左右双语对照阅读文档，并在其中一栏划选了一个词或短语。',
+              '请结合当前句子与对面栏对应的句子，给出精准、深刻、实用的语境精讲，并严格只输出一个合法 JSON 对象（禁止任何 Markdown 围栏或多余文字）：',
+              '{',
+              '  "word": "划选的词或短语",',
+              '  "alignedSpan": "必须是从对面栏对应句子(pairedSentence)中原样截取的最精确对应词或短语子串（保持大小写与原文完全一致，用于精确高亮；若实在找不到可留空）",',
+              '  "phonetic": "音标或拼音（优先给出英文对应词的 IPA 音标，例如 /ɪˈfem.ər.əl/）",',
+              '  "partOfSpeech": "词性及领域标签，例如 n. 名词 · 计算机架构 / adj. 形容词",',
+              '  "contextualMeaning": "结合当前上下文的详细中文释义，点明为什么此处这样翻译或表达（2-3句，清晰凝练）",',
+              '  "nuance": "细微语义辨析、地道搭配或词源/语域提示（1-2句）",',
+              '  "examples": [{"en": "简洁地道的英文例句", "zh": "对应中文译文"}],',
+              ...(etymologyFieldLine ? [etymologyFieldLine] : []),
+              '  "speakText": "最适合朗读学习的短语（若划选为中文且有对应英文 alignedSpan，给出英文；否则给出划选内容）"',
+              '}',
+            ].join('\n');
+
+        const userContent = standaloneWord
+          ? JSON.stringify({ word: selectedText, contextHint: sentenceText ? sentenceText.slice(0, 240) : '' })
+          : JSON.stringify({
+              selectedText,
+              selectedSide: side === 'target' ? '译文栏（右侧）' : '原文栏（左侧）',
+              currentSentence: sentenceText,
+              pairedSentence: pairedSentenceText,
+            });
+
+        let completion: { text: string; usedModel: string };
+        try {
+          completion = await runLlmRawCompletion({
+            provider,
+            model: sanitizedModel,
+            endpointUrl: endpointCheck?.url || '',
+            systemContent,
+            userContent,
+            deepseekThinking,
+            qwenThinking,
+            targetLang: 'zh-CN',
+          });
+        } catch {
+          const freeResult = await callFreeDictionaryExplain({ selectedText, side, pairedSentenceText });
+          const fallbackWord =
+            preLookupWord ||
+            extractLookupEnglishWordServer(freeResult.alignedSpan) ||
+            extractLookupEnglishWordServer(freeResult.speakText);
+          const fallbackEligible = isWordEtymologyEligibleServer(fallbackWord);
+          const fallbackPhonetics = fallbackWord
+            ? prePhoneticPromise && preLookupWord === fallbackWord
+              ? await prePhoneticPromise
+              : await fetchDualPhonetics(fallbackWord)
+            : { phoneticUk: '', phoneticUs: '' };
+          const fallbackEtym =
+            fallbackWord && fallbackEligible
+              ? includeEtymology
+                ? analyzeOfflineEtymology(fallbackWord)
+                : wordEtymologyCache.get(fallbackWord.toLowerCase()) || null
+              : null;
+          return {
+            ...freeResult,
+            phoneticUk: fallbackPhonetics.phoneticUk,
+            phoneticUs: fallbackPhonetics.phoneticUs,
+            lookupWord: fallbackWord || '',
+            etymologyEligible: fallbackEligible,
+            etymology: fallbackEtym,
+          };
+        }
 
         const parsed = extractJsonObjectFromLlm(completion.text) || {};
         const alignedSpan = typeof parsed.alignedSpan === 'string' ? parsed.alignedSpan.trim() : '';
@@ -2055,10 +2877,37 @@ async function startServer() {
           })
           .filter((ex) => ex.en || ex.zh);
 
+        const lookupWord =
+          preLookupWord ||
+          extractLookupEnglishWordServer(alignedSpan) ||
+          extractLookupEnglishWordServer(speakText);
+        const etymologyEligible = isWordEtymologyEligibleServer(lookupWord);
+        const phonetics = lookupWord
+          ? prePhoneticPromise && preLookupWord === lookupWord
+            ? await prePhoneticPromise
+            : await fetchDualPhonetics(lookupWord)
+          : { phoneticUk: '', phoneticUs: '' };
+
+        let etymology: WordEtymologyPayload | null = null;
+        if (lookupWord && etymologyEligible) {
+          if (includeEtymology && parsed.etymology && typeof parsed.etymology === 'object') {
+            etymology = sanitizeEtymologyPayload(parsed.etymology, lookupWord, 'ai');
+            wordEtymologyCache.set(lookupWord.toLowerCase(), etymology);
+          } else {
+            // Return cached etymology if already computed earlier (0 extra tokens), otherwise null
+            etymology = wordEtymologyCache.get(lookupWord.toLowerCase()) || null;
+          }
+        }
+
         const payload: DeepExplainPayload = {
           word: typeof parsed.word === 'string' && parsed.word.trim() ? parsed.word.trim() : selectedText,
           alignedSpan,
           phonetic: typeof parsed.phonetic === 'string' ? parsed.phonetic.trim() : '',
+          phoneticUk: phonetics.phoneticUk,
+          phoneticUs: phonetics.phoneticUs,
+          lookupWord: lookupWord || '',
+          etymologyEligible,
+          etymology,
           partOfSpeech: typeof parsed.partOfSpeech === 'string' ? parsed.partOfSpeech.trim() : '',
           contextualMeaning:
             typeof parsed.contextualMeaning === 'string' && parsed.contextualMeaning.trim()
@@ -2102,6 +2951,10 @@ async function startServer() {
       const normalizedText = normalizeTextForSpeech(text);
       const mixedText = isMixedZhEnText(normalizedText);
       const dominantLang = detectDominantLanguage(normalizedText);
+      const defaultEnglishAccent: 'en-US' | 'en-GB' = req.body?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+      const requestedAccent: 'en-US' | 'en-GB' | '' =
+        req.body?.lang === 'en-GB' ? 'en-GB' : req.body?.lang === 'en-US' ? 'en-US' : '';
+      const effectiveEnglishAccent: 'en-US' | 'en-GB' = requestedAccent || defaultEnglishAccent;
       const ttsEngine = ALLOWED_TTS_ENGINES.has(String(req.body?.ttsEngine))
         ? (String(req.body.ttsEngine) as 'google-cloud-tts' | 'gemini-tts')
         : 'google-cloud-tts';
@@ -2116,7 +2969,7 @@ async function startServer() {
       );
       const speakingRate = Math.min(1.5, Math.max(0.7, Number(req.body?.speakingRate) || 1.0));
 
-      const cacheKey = `${ttsEngine}|${ttsEngine === 'gemini-tts' ? geminiTtsModel : 'chirp3'}|${voicePair.persona}|${speakingRate}|${ttsStylePrompt}|${normalizedText}`;
+      const cacheKey = `${ttsEngine}|${ttsEngine === 'gemini-tts' ? geminiTtsModel : 'chirp3'}|${voicePair.persona}|${effectiveEnglishAccent}|${speakingRate}|${ttsStylePrompt}|${normalizedText}`;
       const cached = ttsCache.get(cacheKey);
       if (cached) {
         return res.json({ ...cached, cached: true });
@@ -2136,6 +2989,7 @@ async function startServer() {
           fallbackToBrowserSpeech: true,
           engine: 'system-tts',
           voiceName: '系统自带语音',
+          englishAccent: effectiveEnglishAccent,
           reason: '未配置 Google Cloud TTS 凭据，已自动降级为系统自带语音',
         });
       }
@@ -2145,6 +2999,7 @@ async function startServer() {
           fallbackToBrowserSpeech: true,
           engine: 'system-tts',
           voiceName: '系统自带语音',
+          englishAccent: effectiveEnglishAccent,
           reason: '未配置 Gemini API Key，已自动降级为系统自带语音',
         });
       }
@@ -2169,8 +3024,14 @@ async function startServer() {
 
           if (ready) {
             const synthesizeOneGcp = async (segText: string, segLang: 'zh-CN' | 'en-US', encoding: 'MP3' | 'LINEAR16') => {
-              const segVoice = segLang === 'zh-CN' ? voicePair.zhVoice : voicePair.enVoice;
-              const languageCode = segLang === 'zh-CN' ? 'cmn-CN' : 'en-US';
+              const useBritish = segLang !== 'zh-CN' && effectiveEnglishAccent === 'en-GB';
+              const segVoice =
+                segLang === 'zh-CN'
+                  ? voicePair.zhVoice
+                  : useBritish
+                    ? voicePair.enGbVoice
+                    : voicePair.enUsVoice;
+              const languageCode = segLang === 'zh-CN' ? 'cmn-CN' : useBritish ? 'en-GB' : 'en-US';
               const audioConfig =
                 encoding === 'LINEAR16'
                   ? { audioEncoding: 'LINEAR16', sampleRateHertz: 24000, speakingRate }
@@ -2190,7 +3051,7 @@ async function startServer() {
             };
 
             const segments = segmentMixedBilingualText(normalizedText, {
-              zhVoiceIsChirp3: true,
+              zhVoiceIsChirp3: effectiveEnglishAccent !== 'en-GB',
               bilingualMix: true,
             });
 
@@ -2209,7 +3070,7 @@ async function startServer() {
                   audioContent: Buffer.from(stitched).toString('base64'),
                   mimeType: 'audio/wav',
                   engine: 'google-cloud-tts',
-                  voiceName: `Chirp 3: HD · ${voicePair.persona}`,
+                  voiceName: `Chirp 3: HD · ${voicePair.persona} (中/${effectiveEnglishAccent === 'en-GB' ? '英' : '美'})`,
                   bilingualStitched: true,
                   segmentCount: segments.length,
                 };
@@ -2224,7 +3085,7 @@ async function startServer() {
                 audioContent: singleAudio,
                 mimeType: 'audio/mp3',
                 engine: 'google-cloud-tts',
-                voiceName: `Chirp 3: HD · ${voicePair.persona}`,
+                voiceName: `Chirp 3: HD · ${voicePair.persona}${dominantLang !== 'zh-CN' ? (effectiveEnglishAccent === 'en-GB' ? ' (英音)' : ' (美音)') : ''}`,
               };
               ttsCache.set(cacheKey, payload);
               return payload;
@@ -2245,10 +3106,17 @@ async function startServer() {
             : speakingRate <= 0.9
               ? 'Calm, measured, crystal-clear studio pronunciation'
               : 'Natural, refined, articulate studio voice';
+        const accentCue =
+          dominantLang !== 'zh-CN' || mixedText
+            ? effectiveEnglishAccent === 'en-GB'
+              ? 'Authentic Received Pronunciation British English accent (en-GB)'
+              : 'Authentic General American English accent (en-US)'
+            : '';
         const paceCue = [
           ttsStylePrompt || basePaceCue,
+          accentCue,
           mixedText
-            ? 'Fluent bilingual Mandarin Chinese and native American English speaker: pronounce Chinese smoothly in standard Mandarin and English words with authentic native English accent, transitioning seamlessly between languages without awkward pauses.'
+            ? `Fluent bilingual Mandarin Chinese and native ${effectiveEnglishAccent === 'en-GB' ? 'British' : 'American'} English speaker: pronounce Chinese smoothly in standard Mandarin and English words with authentic native ${effectiveEnglishAccent === 'en-GB' ? 'British' : 'American'} English accent, transitioning seamlessly between languages without awkward pauses.`
             : '',
         ]
           .filter(Boolean)
@@ -2262,7 +3130,14 @@ async function startServer() {
               },
             }
           : {
-              text: ttsStylePrompt ? `Say in a ${ttsStylePrompt} tone: ${normalizedText}` : normalizedText,
+              text:
+                effectiveEnglishAccent === 'en-GB' && (dominantLang !== 'zh-CN' || mixedText)
+                  ? `Pronounce English words clearly with a British English accent: ${normalizedText}`
+                  : requestedAccent === 'en-US'
+                    ? `Pronounce clearly with an American English accent: ${normalizedText}`
+                    : ttsStylePrompt
+                      ? `Say in a ${ttsStylePrompt} tone: ${normalizedText}`
+                      : normalizedText,
             };
 
         const response = await ttsAi.models.generateContent({
@@ -2295,7 +3170,7 @@ async function startServer() {
           mimeType: 'audio/wav',
           engine: 'gemini-tts',
           model: targetModel,
-          voiceName: `${targetModel} · ${geminiVoice}`,
+          voiceName: `${targetModel} · ${geminiVoice}${requestedAccent === 'en-GB' ? ' (UK)' : requestedAccent === 'en-US' ? ' (US)' : ''}`,
         };
         ttsCache.set(cacheKey, payload);
         return payload;
@@ -2352,6 +3227,7 @@ async function startServer() {
     const qwenThinking = sanitizeQwenThinking(body.qwenThinking);
     const speakingRate = Math.min(1.4, Math.max(0.75, Number(body.speakingRate) || 1.0));
     const voicePersona = normalizeVoicePersona(body.voicePersona || body.voiceZh || body.voiceEn, 'Kore');
+    const englishAccent: 'en-US' | 'en-GB' = body.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
     const ttsEngine = ALLOWED_TTS_ENGINES.has(String(body.ttsEngine)) ? String(body.ttsEngine) : 'google-cloud-tts';
     const geminiTtsModel = sanitizeModelId('gemini', body.geminiTtsModel, 'gemini-3.8-flash-lite-tts').replace(
       /:medium$/,
@@ -2383,12 +3259,16 @@ async function startServer() {
             deepseek: sanitizeModelId('deepseek', body.deepseekModel, 'deepseek-flash'),
             qwen: sanitizeModelId('qwen', body.qwenModel, 'qwen3.8-flash'),
             youdao: sanitizeModelId('youdao', body.youdaoDomain, 'general'),
+            bing: 'edge-free',
+            google: 'gtx-free',
           },
           endpoints: {
             gemini: sanitizeExportHttpsUrl(body.geminiEndpoint, DEFAULT_PROVIDER_ENDPOINTS.gemini),
             deepseek: sanitizeExportHttpsUrl(body.deepseekEndpoint, DEFAULT_PROVIDER_ENDPOINTS.deepseek),
             qwen: sanitizeExportHttpsUrl(body.qwenEndpoint, DEFAULT_PROVIDER_ENDPOINTS.qwen),
             youdao: sanitizeExportHttpsUrl(body.youdaoEndpoint, DEFAULT_PROVIDER_ENDPOINTS.youdao),
+            bing: 'https://www.bing.com/ttranslatev3',
+            google: 'https://translate.googleapis.com/translate_a/single',
             geminiTts: sanitizeExportHttpsUrl(body.geminiTtsEndpoint, DEFAULT_PROVIDER_ENDPOINTS.gemini),
           },
           apiKeys: {
@@ -2408,6 +3288,7 @@ async function startServer() {
             geminiTtsModel,
             ttsStylePrompt,
             voicePersona,
+            englishAccent,
             speakingRate,
             pitch: 0,
           },

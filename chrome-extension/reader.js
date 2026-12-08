@@ -25,6 +25,35 @@ let activeUtterances = [];
 let audioReqSeq = 0;
 let activePointerCleanup = null;
 let currentExplainSelection = { text: '', side: 'target' };
+let etymologyExpanded = false;
+let explainTrail = [];
+let currentExplainState = null; // { params, data, loadingEtymology }
+let etymFetchSeq = 0;
+
+function extractLookupEnglishWord(raw) {
+  const cleaned = String(raw || '').trim().replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, '');
+  if (!cleaned || cleaned.length < 2 || cleaned.length > 36) return '';
+  return /^[A-Za-z]+(?:-[A-Za-z]+)?$/.test(cleaned) ? cleaned : '';
+}
+
+function createSpeakerSvg(size = 13) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  ['M11 5L6 9H2v6h4l5 4V5z', 'M15.54 8.46a5 5 0 0 1 0 7.07'].forEach((d) => {
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', d);
+    svg.appendChild(p);
+  });
+  return svg;
+}
+
 try {
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     window.speechSynthesis.getVoices();
@@ -60,6 +89,7 @@ const dragOverlay = $('dragOverlay');
 
 const explainCard = $('explainCard');
 const explainHead = $('explainHead');
+const explainBackBtn = $('explainBackBtn');
 const explainWord = $('explainWord');
 const explainPos = $('explainPos');
 const explainYoudaoLink = $('explainYoudaoLink');
@@ -159,14 +189,29 @@ function speakWithSystemTts(text, lang, meta, reqId) {
     // ignore
   }
   const voices = window.speechSynthesis.getVoices();
-  const pickVoice = (prefix) =>
-    voices.find(
-      (v) =>
-        v.lang.toLowerCase().startsWith(prefix) &&
-        /natural|enhanced|google|samantha|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i.test(v.name)
-    ) || voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+  const pickVoice = (targetLang) => {
+    const lower = String(targetLang || 'en-US').toLowerCase();
+    const qualityRe = /natural|enhanced|google|daniel|serena|martha|samantha|alex|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i;
+    if (!lower.startsWith('zh')) {
+      const exactCode = lower === 'en-gb' ? 'en-gb' : 'en-us';
+      return (
+        voices.find((v) => v.lang.toLowerCase().replace('_', '-').startsWith(exactCode) && qualityRe.test(v.name)) ||
+        voices.find((v) => v.lang.toLowerCase().replace('_', '-').startsWith(exactCode)) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('en') && qualityRe.test(v.name)) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('en'))
+      );
+    }
+    return (
+      voices.find((v) => v.lang.toLowerCase().startsWith('zh') && qualityRe.test(v.name)) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith('zh'))
+    );
+  };
 
-  const fallbackLang = meta?.lang || lang || (/[\u4e00-\u9fff]/.test(text) ? 'zh-CN' : 'en-US');
+  const defaultEnAccent = settings.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+  const fallbackLang =
+    meta?.lang ||
+    lang ||
+    (/[\u4e00-\u9fff]/.test(text) ? 'zh-CN' : defaultEnAccent);
   const queue =
     Array.isArray(meta?.segments) && meta.segments.length > 0
       ? meta.segments
@@ -176,11 +221,16 @@ function speakWithSystemTts(text, lang, meta, reqId) {
   activeUtterances = [];
   queue.forEach((seg) => {
     const utter = new SpeechSynthesisUtterance(seg.text);
-    const targetLang = seg.lang && seg.lang.startsWith('zh') ? 'zh-CN' : 'en-US';
-    const prefix = targetLang.startsWith('zh') ? 'zh' : 'en';
+    const targetLang = seg.lang && seg.lang.startsWith('zh')
+      ? 'zh-CN'
+      : seg.lang === 'en-GB'
+        ? 'en-GB'
+        : seg.lang === 'en-US'
+          ? 'en-US'
+          : (fallbackLang === 'en-GB' ? 'en-GB' : defaultEnAccent);
     utter.lang = targetLang;
     utter.rate = rate;
-    const preferred = pickVoice(prefix);
+    const preferred = pickVoice(targetLang);
     if (preferred) utter.voice = preferred;
     const release = () => {
       activeUtterances = activeUtterances.filter((u) => u !== utter);
@@ -196,9 +246,11 @@ async function speakText(text, lang) {
   if (!text || !text.trim()) return;
   stopAudio();
   const reqId = audioReqSeq;
+  const defaultEnAccent = settings.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+  const explicitAccent = lang === 'en-GB' ? 'en-GB' : lang === 'en-US' ? 'en-US' : defaultEnAccent;
   const res = await sendRuntimeMessage({
     type: 'LUMINA_TTS',
-    payload: { text: text.trim(), lang }
+    payload: { text: text.trim(), lang, englishAccent: explicitAccent }
   });
   if (reqId !== audioReqSeq) return;
   if (res?.ok && res.data?.fallbackToSystemTts) {
@@ -578,34 +630,183 @@ async function handleFileObject(file) {
 // ---------------------------------------------------------------------------
 // Contextual Deep Explain Popover (Right & Left Selection)
 // ---------------------------------------------------------------------------
-function renderExplainCardBody(data, side) {
+function persistEtymologyExpanded(nextVal) {
+  etymologyExpanded = Boolean(nextVal);
+  try {
+    chrome.storage.local.set({ luminaEtymologyExpanded: etymologyExpanded });
+  } catch {
+    // ignore
+  }
+}
+
+function updateExplainBackBtn() {
+  if (!explainBackBtn) return;
+  if (explainTrail.length > 0) {
+    const prev = explainTrail[explainTrail.length - 1];
+    const lbl = prev?.data?.word || prev?.params?.selectedText || '返回';
+    explainBackBtn.textContent = `← ${lbl}`;
+    explainBackBtn.classList.add('visible');
+  } else {
+    explainBackBtn.textContent = '';
+    explainBackBtn.classList.remove('visible');
+  }
+}
+
+function getExplainLookupEnglishWord(data, params) {
+  return (
+    extractLookupEnglishWord(data?.word || '') ||
+    extractLookupEnglishWord(params?.selectedText || '') ||
+    extractLookupEnglishWord(data?.alignedSpan || '') ||
+    extractLookupEnglishWord(data?.speakText || '')
+  );
+}
+
+function buildPhoneticStripElement(word, phoneticUs, phoneticUk, fallbackPhonetic) {
+  const us = phoneticUs || (!phoneticUk ? fallbackPhonetic : '');
+  const uk = phoneticUk || '';
+  if (!us && !uk) return null;
+  const row = document.createElement('div');
+  row.className = 'phonetic-row';
+  const speakWord = word || '';
+  // US FIRST, UK SECOND (explicit user requirement)
+  const items = [];
+  if (us) items.push({ label: '美', accent: 'en-US', ipa: us });
+  if (uk) items.push({ label: '英', accent: 'en-GB', ipa: uk });
+  items.forEach((item) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'phonetic-btn';
+    btn.title = `点击朗读${item.label}式发音 (${item.accent})`;
+    const tag = document.createElement('span');
+    tag.className = 'phonetic-tag';
+    tag.textContent = item.label;
+    const ipa = document.createElement('span');
+    ipa.className = 'phonetic-ipa';
+    ipa.textContent = item.ipa;
+    btn.append(createSpeakerSvg(12), tag, ipa);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (speakWord) void speakText(speakWord, item.accent);
+    });
+    row.appendChild(btn);
+  });
+  return row;
+}
+
+async function lazyFetchExplainEtymology(lookupWord) {
+  if (!lookupWord || !currentExplainState) return;
+  const seq = ++etymFetchSeq;
+  currentExplainState.loadingEtymology = true;
+  renderExplainCardBody(currentExplainState.data, currentExplainState.params);
+
+  const res = await sendRuntimeMessage({
+    type: 'LUMINA_WORD_INSIGHTS',
+    payload: {
+      word: lookupWord,
+      includeEtymology: true,
+      provider: settings.provider
+    }
+  });
+  if (seq !== etymFetchSeq || !currentExplainState) return;
+  currentExplainState.loadingEtymology = false;
+  if (res?.ok && res.data) {
+    if (res.data.phoneticUs && !currentExplainState.data.phoneticUs) {
+      currentExplainState.data.phoneticUs = res.data.phoneticUs;
+    }
+    if (res.data.phoneticUk && !currentExplainState.data.phoneticUk) {
+      currentExplainState.data.phoneticUk = res.data.phoneticUk;
+    }
+    if (res.data.etymology) {
+      currentExplainState.data.etymology = res.data.etymology;
+    }
+  }
+  renderExplainCardBody(currentExplainState.data, currentExplainState.params);
+}
+
+function jumpExplainToCognate(cognateWord) {
+  const clean = extractLookupEnglishWord(cognateWord);
+  if (!clean || !currentExplainState) return;
+  explainTrail.push({
+    params: currentExplainState.params,
+    data: currentExplainState.data
+  });
+  if (explainTrail.length > 8) explainTrail.shift();
+  updateExplainBackBtn();
+  void openExplainPopover({
+    selectedText: clean,
+    side: 'source',
+    sentenceId: null,
+    sentenceText: '',
+    pairedSentenceText: '',
+    standaloneWord: true,
+    preservePosition: true,
+    keepTrail: true
+  });
+}
+
+function stepBackExplainTrail() {
+  if (explainTrail.length === 0) return;
+  const prev = explainTrail.pop();
+  updateExplainBackBtn();
+  if (!prev) return;
+  currentExplainState = { params: prev.params, data: prev.data, loadingEtymology: false };
+  currentExplainSelection = { text: prev.params.selectedText, side: prev.params.side };
+  explainWord.textContent = prev.data.word || prev.params.selectedText;
+  if (prev.data.partOfSpeech) {
+    explainPos.textContent = prev.data.partOfSpeech;
+    explainPos.style.display = 'inline-block';
+  } else {
+    explainPos.style.display = 'none';
+  }
+  explainYoudaoLink.href = `https://dict.youdao.com/w/${encodeURIComponent(prev.data.alignedSpan || prev.params.selectedText)}/`;
+  renderExplainCardBody(prev.data, prev.params);
+  if (prev.data.alignedSpan && prev.params.sentenceId) {
+    spotlight = {
+      targetSide: prev.params.side === 'target' ? 'source' : 'target',
+      sid: prev.params.sentenceId,
+      phrase: prev.data.alignedSpan
+    };
+    applyHighlightClasses();
+  }
+}
+
+function renderExplainCardBody(data, paramsOrSide) {
+  const params = typeof paramsOrSide === 'string' ? { side: paramsOrSide } : (paramsOrSide || {});
+  const side = params.side === 'source' ? 'source' : 'target';
+  const lookupWord = getExplainLookupEnglishWord(data, params);
   explainBody.textContent = '';
 
+  const phoneticEl = buildPhoneticStripElement(lookupWord, data.phoneticUs, data.phoneticUk, data.phonetic);
+
+  // 1. Top aligned expression + US-first dual phonetics
   if (data.alignedSpan) {
     const box = document.createElement('div');
     box.className = 'aligned-box';
     const left = document.createElement('div');
+    left.style.minWidth = '0';
     const lbl = document.createElement('span');
     lbl.className = 'aligned-label';
-    lbl.textContent = side === 'target' ? '对应原文表达（左侧已高亮）' : '对应译文表达（右侧已高亮）';
+    lbl.textContent = params.standaloneWord
+      ? '核心对应词义'
+      : side === 'target'
+        ? '对应原文表达（左侧已高亮）'
+        : '对应译文表达（右侧已高亮）';
     const row = document.createElement('div');
     const val = document.createElement('span');
     val.className = 'aligned-val';
     val.textContent = data.alignedSpan;
     row.appendChild(val);
-    if (data.phonetic) {
-      const ipa = document.createElement('span');
-      ipa.className = 'aligned-ipa';
-      ipa.textContent = data.phonetic;
-      row.appendChild(ipa);
-    }
     left.appendChild(lbl);
     left.appendChild(row);
+    if (phoneticEl) {
+      left.appendChild(phoneticEl);
+    }
 
     const spk = document.createElement('button');
     spk.type = 'button';
     spk.className = 'glass-btn';
     spk.style.padding = '5px 9px';
+    spk.style.flexShrink = '0';
     spk.textContent = '朗读';
     spk.addEventListener('click', () => {
       void speakText(data.speakText || data.alignedSpan, data.speakLang || 'en-US');
@@ -614,13 +815,127 @@ function renderExplainCardBody(data, side) {
     box.appendChild(left);
     box.appendChild(spk);
     explainBody.appendChild(box);
+  } else if (phoneticEl) {
+    explainBody.appendChild(phoneticEl);
   }
 
+  // 2. Collapsible Word Root/Affix Etymology Block — AT THE VERY TOP RIGHT BELOW PHONETICS (before 语境深度释义)
+  if (lookupWord) {
+    const etymBox = document.createElement('div');
+    etymBox.className = 'etym-box';
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = `etym-toggle${etymologyExpanded ? ' expanded' : ''}`;
+    toggle.setAttribute('aria-expanded', etymologyExpanded ? 'true' : 'false');
+
+    const leftSpan = document.createElement('span');
+    leftSpan.className = 'etym-toggle-left';
+    const previewFormula =
+      data.etymology?.parts?.length > 0 ? data.etymology.parts.map((p) => p.text).join(' + ') : '';
+    leftSpan.textContent = etymologyExpanded
+      ? '词根词缀记忆法'
+      : previewFormula
+        ? `词根词缀 · ${previewFormula}`
+        : '词根词缀记忆法 · 点击展开';
+
+    const caret = document.createElement('span');
+    caret.className = 'etym-caret';
+    caret.textContent = '▾';
+    toggle.append(leftSpan, caret);
+    toggle.addEventListener('click', () => {
+      const nextExpanded = !etymologyExpanded;
+      persistEtymologyExpanded(nextExpanded);
+      if (nextExpanded && !data.etymology && !currentExplainState?.loadingEtymology) {
+        void lazyFetchExplainEtymology(lookupWord);
+      } else {
+        renderExplainCardBody(data, params);
+      }
+    });
+    etymBox.appendChild(toggle);
+
+    if (etymologyExpanded) {
+      const body = document.createElement('div');
+      body.className = 'etym-body';
+      if (currentExplainState?.loadingEtymology && !data.etymology) {
+        const loading = document.createElement('div');
+        loading.className = 'etym-gloss';
+        loading.textContent = '正在拆解词根词缀…';
+        body.appendChild(loading);
+      } else if (data.etymology) {
+        const etym = data.etymology;
+        if (Array.isArray(etym.parts) && etym.parts.length > 0) {
+          const formula = document.createElement('div');
+          formula.className = 'etym-formula';
+          etym.parts.forEach((part, idx) => {
+            if (idx > 0) {
+              const plus = document.createElement('span');
+              plus.className = 'etym-plus';
+              plus.textContent = '+';
+              formula.appendChild(plus);
+            }
+            const span = document.createElement('span');
+            if (part.kind === 'root') span.className = 'etym-part-root';
+            span.textContent = part.text;
+            formula.appendChild(span);
+            if (part.gloss) {
+              const g = document.createElement('span');
+              g.className = 'etym-gloss';
+              g.textContent = `(${part.gloss})`;
+              formula.appendChild(g);
+            }
+          });
+          body.appendChild(formula);
+        }
+        if (etym.mnemonic) {
+          const mn = document.createElement('div');
+          mn.className = 'etym-mnemonic';
+          mn.textContent = etym.mnemonic;
+          body.appendChild(mn);
+        }
+        if (Array.isArray(etym.cognates) && etym.cognates.length > 0) {
+          const cogRow = document.createElement('div');
+          cogRow.className = 'cognate-row';
+          const lbl = document.createElement('span');
+          lbl.textContent = '同根';
+          cogRow.appendChild(lbl);
+          etym.cognates.forEach((cog) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'cognate-btn';
+            btn.title = `点击跳转到同根词 ${cog.word}`;
+            btn.appendChild(document.createTextNode(cog.word));
+            if (cog.gloss) {
+              const g = document.createElement('span');
+              g.className = 'cognate-gloss';
+              g.textContent = cog.gloss;
+              btn.appendChild(g);
+            }
+            btn.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              jumpExplainToCognate(cog.word);
+            });
+            cogRow.appendChild(btn);
+          });
+          body.appendChild(cogRow);
+        }
+      } else {
+        const empty = document.createElement('div');
+        empty.className = 'etym-gloss';
+        empty.textContent = '暂未获取到词根拆解，请稍后重试。';
+        body.appendChild(empty);
+      }
+      etymBox.appendChild(body);
+    }
+    explainBody.appendChild(etymBox);
+  }
+
+  // 3. Contextual Meaning
   if (data.contextualMeaning) {
     const sec = document.createElement('div');
     const t = document.createElement('div');
     t.className = 'sec-title';
-    t.textContent = '语境深度释义';
+    t.textContent = params.standaloneWord ? '核心释义与用法' : '语境深度释义';
     const p = document.createElement('div');
     p.textContent = data.contextualMeaning;
     sec.appendChild(t);
@@ -671,8 +986,8 @@ function renderExplainCardBody(data, side) {
         exSpk.type = 'button';
         exSpk.className = 'mini-btn';
         exSpk.title = '朗读例句';
-        exSpk.textContent = '🔊';
-        exSpk.addEventListener('click', () => void speakText(ex.en, 'en-US'));
+        exSpk.appendChild(createSpeakerSvg(14));
+        exSpk.addEventListener('click', () => void speakText(ex.en, settings.tts?.englishAccent || 'en-US'));
         item.appendChild(exSpk);
       }
       sec.appendChild(item);
@@ -683,21 +998,31 @@ function renderExplainCardBody(data, side) {
 
 async function openExplainPopover(params) {
   const seq = ++explainSeq;
+  etymFetchSeq += 1;
+  if (!params.keepTrail) {
+    explainTrail = [];
+    updateExplainBackBtn();
+  }
   currentExplainSelection = { text: params.selectedText, side: params.side };
+  currentExplainState = null;
 
   applyExplainSize();
-  const cardW = Math.min(explainSize.width || 386, window.innerWidth - 24);
-  const cardH = explainSize.height || 360;
-  const x = Math.max(12, Math.min(window.innerWidth - cardW - 12, params.x - cardW / 2));
-  const y = Math.max(66, Math.min(window.innerHeight - Math.min(cardH, window.innerHeight - 80), params.y + 12));
-  explainCard.style.left = `${x}px`;
-  explainCard.style.top = `${y}px`;
+  if (!params.preservePosition) {
+    const cardW = Math.min(explainSize.width || 386, window.innerWidth - 24);
+    const cardH = explainSize.height || 360;
+    const x = Math.max(12, Math.min(window.innerWidth - cardW - 12, (params.x || window.innerWidth / 2) - cardW / 2));
+    const y = Math.max(66, Math.min(window.innerHeight - Math.min(cardH, window.innerHeight - 80), (params.y || 140) + 12));
+    explainCard.style.left = `${x}px`;
+    explainCard.style.top = `${y}px`;
+  }
   explainCard.classList.add('visible');
 
   explainWord.textContent = params.selectedText;
   explainPos.style.display = 'none';
   explainYoudaoLink.href = `https://dict.youdao.com/w/${encodeURIComponent(params.selectedText)}/`;
-  explainBody.textContent = '正在结合双语上下文生成深度释义并定位对应表达…';
+  explainBody.textContent = params.standaloneWord
+    ? `正在解析同根词 ${params.selectedText} 的释义与音标…`
+    : '正在结合双语上下文生成深度释义并定位对应表达…';
 
   const res = await sendRuntimeMessage({
     type: 'LUMINA_EXPLAIN',
@@ -706,7 +1031,9 @@ async function openExplainPopover(params) {
       side: params.side,
       sentenceText: params.sentenceText,
       pairedSentenceText: params.pairedSentenceText,
-      provider: settings.provider
+      provider: settings.provider,
+      includeEtymology: etymologyExpanded,
+      standaloneWord: Boolean(params.standaloneWord)
     }
   });
 
@@ -717,15 +1044,16 @@ async function openExplainPopover(params) {
   }
 
   const data = res.data;
+  currentExplainState = { params, data, loadingEtymology: false };
   explainWord.textContent = data.word || params.selectedText;
   if (data.partOfSpeech) {
     explainPos.textContent = data.partOfSpeech;
     explainPos.style.display = 'inline-block';
   }
   explainYoudaoLink.href = `https://dict.youdao.com/w/${encodeURIComponent(data.alignedSpan || params.selectedText)}/`;
-  renderExplainCardBody(data, params.side);
+  renderExplainCardBody(data, params);
 
-  if (data.alignedSpan && params.sentenceId) {
+  if (data.alignedSpan && params.sentenceId && !params.standaloneWord) {
     spotlight = {
       targetSide: params.side === 'target' ? 'source' : 'target',
       sid: params.sentenceId,
@@ -1134,20 +1462,36 @@ explainCard.querySelectorAll('[data-dir]').forEach((handle) => {
   });
 });
 
+explainBackBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  stepBackExplainTrail();
+});
+
 explainCloseBtn.addEventListener('click', () => {
   explainCard.classList.remove('visible');
+  explainTrail = [];
+  updateExplainBackBtn();
   stopAudio();
 });
 
 explainSpeakSelBtn.addEventListener('click', () => {
-  const lang = currentExplainSelection.side === 'target' ? settings.targetLang : (currentDoc?.detectedLang || 'en-US');
+  const defaultEnAccent = settings.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+  const rawLang = currentExplainSelection.side === 'target' ? settings.targetLang : (currentDoc?.detectedLang || defaultEnAccent);
+  const lang = rawLang && rawLang.startsWith('zh') ? 'zh-CN' : defaultEnAccent;
   void speakText(currentExplainSelection.text, lang);
 });
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     explainCard.classList.remove('visible');
+    explainTrail = [];
+    updateExplainBackBtn();
     stopAudio();
+    return;
+  }
+  if (explainCard.classList.contains('visible') && explainTrail.length > 0 && e.altKey && e.key === 'ArrowLeft') {
+    e.preventDefault();
+    stepBackExplainTrail();
   }
 });
 
@@ -1176,13 +1520,39 @@ window.addEventListener('drop', (e) => {
 
 // Boot: load user settings & check for pending file handoff or ?sourceUrl=
 async function boot() {
-  const stored = await chrome.storage.local.get('luminaSettings');
+  const stored = await chrome.storage.local.get(['luminaSettings', 'luminaEtymologyExpanded']);
   if (stored?.luminaSettings) {
     settings = {
       ...settings,
       ...stored.luminaSettings,
-      models: { ...settings.models, ...(stored.luminaSettings.models || {}) }
+      models: { ...settings.models, ...(stored.luminaSettings.models || {}) },
+      tts: { ...settings.tts, ...(stored.luminaSettings.tts || {}) }
     };
+  }
+  if (typeof stored?.luminaEtymologyExpanded === 'boolean') {
+    etymologyExpanded = stored.luminaEtymologyExpanded;
+  }
+  try {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local') return;
+      if (changes.luminaSettings?.newValue) {
+        settings = {
+          ...settings,
+          ...changes.luminaSettings.newValue,
+          models: { ...settings.models, ...(changes.luminaSettings.newValue.models || {}) },
+          tts: { ...settings.tts, ...(changes.luminaSettings.newValue.tts || {}) }
+        };
+        updateToolbarState();
+      }
+      if (typeof changes.luminaEtymologyExpanded?.newValue === 'boolean') {
+        etymologyExpanded = changes.luminaEtymologyExpanded.newValue;
+        if (currentExplainState) {
+          renderExplainCardBody(currentExplainState.data, currentExplainState.params);
+        }
+      }
+    });
+  } catch {
+    // ignore
   }
   updateToolbarState();
   void syncPopoutButtonState();

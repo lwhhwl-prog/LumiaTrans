@@ -83,6 +83,7 @@
     }
     section {
       position: relative;
+      isolation: isolate;
       background: var(--card);
       backdrop-filter: blur(36px) saturate(210%);
       -webkit-backdrop-filter: blur(36px) saturate(210%);
@@ -97,7 +98,10 @@
         inset 0 1.5px 0 var(--rim-top),
         inset 0 -1px 0 rgba(15, 23, 42, 0.04),
         var(--shadow);
-      overflow: hidden;
+      overflow: visible;
+    }
+    section:has(.voice-select.open) {
+      z-index: 60;
     }
     section::before {
       content: "";
@@ -105,6 +109,7 @@
       inset: 0;
       border-radius: inherit;
       pointer-events: none;
+      z-index: -1;
       background: linear-gradient(180deg, rgba(255, 255, 255, 0.36) 0%, rgba(255, 255, 255, 0.04) 16%, transparent 36%);
     }
     @media (prefers-color-scheme: dark) {
@@ -112,7 +117,7 @@
         background: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.02) 14%, transparent 34%);
       }
     }
-    section > * { position: relative; z-index: 1; }
+    section > * { position: relative; }
     section h2 {
       margin: 0;
       font-size: 15.5px;
@@ -192,6 +197,214 @@
     input:focus, select:focus, textarea:focus {
       border-color: var(--accent);
       box-shadow: inset 0 1px 0 var(--rim-top), 0 0 0 3px var(--accent-soft);
+    }
+    .voice-select {
+      position: relative;
+    }
+    .voice-select.open {
+      z-index: 80;
+    }
+    .voice-trigger {
+      width: 100%;
+      border: 1px solid var(--border);
+      background: var(--input-bg);
+      color: var(--text);
+      border-radius: 12px;
+      padding: 9px 12px;
+      font-size: 13px;
+      font-family: inherit;
+      text-align: left;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      outline: none;
+      box-shadow: inset 0 1px 0 var(--rim-top);
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .voice-trigger:focus-visible,
+    .voice-select.open .voice-trigger {
+      border-color: var(--accent);
+      box-shadow: inset 0 1px 0 var(--rim-top), 0 0 0 3px var(--accent-soft);
+    }
+    .voice-trigger-main {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1;
+    }
+    .voice-icon {
+      flex-shrink: 0;
+      color: var(--muted);
+      opacity: 0.85;
+    }
+    .voice-trigger-text {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .voice-trigger-caret {
+      flex-shrink: 0;
+      color: var(--muted);
+      transition: transform 140ms ease;
+    }
+    .voice-select.open .voice-trigger-caret {
+      transform: rotate(180deg);
+    }
+    @keyframes voiceMenuIn {
+      from { opacity: 0; transform: translateY(-4px) scale(0.99); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .voice-menu {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: calc(100% + 6px);
+      z-index: 90;
+      display: none;
+      max-height: 312px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding: 6px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.985);
+      backdrop-filter: blur(24px) saturate(160%);
+      -webkit-backdrop-filter: blur(24px) saturate(160%);
+      border: 1px solid rgba(15, 23, 42, 0.12);
+      box-shadow:
+        0 20px 48px -12px rgba(15, 23, 42, 0.22),
+        0 4px 12px -2px rgba(15, 23, 42, 0.08);
+      scrollbar-width: thin;
+      scrollbar-color: rgba(15, 23, 42, 0.2) transparent;
+    }
+    @media (prefers-color-scheme: dark) {
+      .voice-menu {
+        background: rgba(20, 25, 36, 0.985);
+        border-color: rgba(255, 255, 255, 0.16);
+        box-shadow:
+          0 24px 56px -12px rgba(0, 0, 0, 0.68),
+          0 4px 14px -2px rgba(0, 0, 0, 0.42);
+        scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+      }
+    }
+    .voice-menu::-webkit-scrollbar {
+      width: 5px;
+    }
+    .voice-menu::-webkit-scrollbar-button {
+      display: none;
+      width: 0;
+      height: 0;
+    }
+    .voice-menu::-webkit-scrollbar-track {
+      background: transparent;
+      margin: 6px 0;
+    }
+    .voice-menu::-webkit-scrollbar-thumb {
+      background: rgba(15, 23, 42, 0.18);
+      border-radius: 999px;
+    }
+    .voice-menu::-webkit-scrollbar-thumb:hover {
+      background: rgba(15, 23, 42, 0.34);
+    }
+    @media (prefers-color-scheme: dark) {
+      .voice-menu::-webkit-scrollbar-thumb {
+        background: rgba(255, 255, 255, 0.2);
+      }
+      .voice-menu::-webkit-scrollbar-thumb:hover {
+        background: rgba(255, 255, 255, 0.36);
+      }
+    }
+    .voice-select.flip-up .voice-menu {
+      top: auto;
+      bottom: calc(100% + 6px);
+    }
+    .voice-select.open .voice-menu {
+      display: block;
+      animation: voiceMenuIn 140ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .voice-group-label {
+      padding: 5px 10px 4px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+    .voice-group + .voice-group {
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border);
+    }
+    .voice-option {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--text);
+      border-radius: 10px;
+      padding: 7px 10px;
+      text-align: left;
+      font-family: inherit;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      transition: background 120ms ease;
+    }
+    .voice-option:hover {
+      background: var(--accent-soft);
+    }
+    .voice-option.active {
+      background: var(--accent-soft);
+    }
+    .voice-option-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1;
+    }
+    .voice-option.active .voice-icon {
+      color: var(--accent);
+      opacity: 1;
+    }
+    .voice-option-body {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .voice-option-head {
+      display: flex;
+      align-items: baseline;
+      gap: 7px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text);
+    }
+    .voice-option.active .voice-option-head {
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .voice-option-rec {
+      font-size: 10.5px;
+      font-weight: 400;
+      color: var(--muted);
+    }
+    .voice-option-note {
+      font-size: 11.5px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .voice-option-check {
+      flex-shrink: 0;
+      color: var(--accent);
+      opacity: 0;
+    }
+    .voice-option.active .voice-option-check {
+      opacity: 1;
     }
     .secret-wrap {
       position: relative;
@@ -331,7 +544,7 @@
               <option value="qwen">Alibaba Qwen (通义千问)</option>
             </optgroup>
             <optgroup label="免配置免费引擎（零 Key）">
-              <option value="bing">必应翻译（微软 Edge 免费直连）</option>
+              <option value="bing">必应翻译（微软免费直连）</option>
               <option value="google">Google 翻译（免费直连 · 不可达自动切必应）</option>
             </optgroup>
           </select>
@@ -347,7 +560,7 @@
           <label for="style">翻译风格（大模型生效）</label>
           <select id="style">
             <option value="natural">信达雅（自然母语）</option>
-            <option value="concise">极简精准</option>
+            <option value="concise">简明准确</option>
             <option value="academic">学术专业</option>
             <option value="business">商务地道</option>
           </select>
@@ -355,17 +568,17 @@
         <div class="field">
           <label for="triggerMode">划词触发方式</label>
           <select id="triggerMode">
-            <option value="icon">划词显示水晶微标（点击展开）</option>
+            <option value="icon">划词显示悬浮图标（点击展开）</option>
             <option value="instant">划词立即展开翻译</option>
             <option value="alt">按住 Alt / Option 键划词触发</option>
           </select>
         </div>
         <div class="field">
-          <label for="theme">水晶材质外观</label>
+          <label for="theme">界面外观</label>
           <select id="theme">
             <option value="adaptive">跟随系统自动适配</option>
-            <option value="light">通透浅晶</option>
-            <option value="dark">深空曜石</option>
+            <option value="light">浅色</option>
+            <option value="dark">深色</option>
           </select>
         </div>
       </div>
@@ -378,7 +591,7 @@
             <button type="button" id="testGoogleBtn" class="btn btn-ghost btn-sm">测试 Google</button>
           </div>
         </div>
-        <span id="testMsgFree" class="test-msg">开箱即用：必应翻译支持国内高速直连与双语文档批量翻译；Google 翻译在 4.5s 内不可达时将自动静默切换必应并在卡片角落轻量提示。浮窗底部按 1–6 可随时秒切引擎。</span>
+        <span id="testMsgFree" class="test-msg">开箱即用：必应翻译支持国内稳定直连与双语文档批量翻译；Google 翻译在 4.5s 内不可达时将自动静默切换必应并在卡片角落轻量提示。浮窗底部按 1–6 可快速切换引擎。</span>
       </div>
     </section>
 
@@ -397,7 +610,7 @@
           <div class="field">
             <label for="geminiModelPreset">官方最新模型预设（下拉选择）</label>
             <select id="geminiModelPreset">
-              <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite（极速轻量默认）</option>
+              <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite（轻量默认）</option>
               <option value="gemini-4-hydrogen">Gemini 4 Flash (gemini-4-hydrogen)</option>
               <option value="gemini-4-neon">Gemini 4 Pro (gemini-4-neon)</option>
               <option value="gemini-4-carbon">Gemini 4 Carbon (gemini-4-carbon)</option>
@@ -442,7 +655,7 @@
             <label for="deepseekModelPreset">官方最新模型预设（下拉选择）</label>
             <select id="deepseekModelPreset">
               <option value="deepseek-flash">DeepSeek-V4.1-Flash (deepseek-flash · 默认 · 1~2元/M)</option>
-              <option value="deepseek-v4-pro">DeepSeek-V4-Pro (deepseek-v4-pro · 旗舰 · 4.5~9元/M)</option>
+              <option value="deepseek-v4-pro">DeepSeek-V4-Pro (deepseek-v4-pro · 深度精翻 · 4.5~9元/M)</option>
               <option value="deepseek-chat">DeepSeek Chat（兼容旧别名）</option>
               <option value="deepseek-reasoner">DeepSeek Reasoner（兼容旧别名）</option>
               <option value="__custom__">自定义模型名称…</option>
@@ -467,7 +680,7 @@
         <div class="field">
           <label for="deepseekThinking">思考模式（官方 thinking / reasoning_effort）</label>
           <select id="deepseekThinking">
-            <option value="disabled">关闭思考模式（极速默认，直出译文、最省 Token）</option>
+            <option value="disabled">关闭思考模式（默认，直出译文、节省 Token）</option>
             <option value="low">开启思考 · 轻度（reasoning_effort: low）</option>
             <option value="high">开启思考 · 标准（reasoning_effort: high，官方默认）</option>
             <option value="max">开启思考 · 深度（reasoning_effort: max，适合长难句精翻）</option>
@@ -495,15 +708,15 @@
             <label for="qwenModelPreset">官方最新模型预设（下拉选择）</label>
             <select id="qwenModelPreset">
               <option value="qwen3.8-flash">Qwen3.8-Flash（推荐主力 · 1M · ¥0.8/¥2.7/M）</option>
-              <option value="qwen4-max">Qwen4-Max（最新旗舰 · 1M · ¥10/¥30/M）</option>
+              <option value="qwen4-max">Qwen4-Max（高阶主力 · 1M · ¥10/¥30/M）</option>
               <option value="qwen3.8-max">Qwen3.8-Max（深度精翻 · 1M · ¥12/¥36/M）</option>
               <option value="qwen3.7-plus">Qwen3.7-Plus（均衡主力 · 1M · ¥2/¥8/M）</option>
-              <option value="qwen3.7-flash">Qwen3.7-Flash（超值极速 · ¥0.2/¥0.8/M）</option>
-              <option value="qwen-mt-flash">Qwen-MT-Flash（专用机器翻译·极速）</option>
-              <option value="qwen-mt-plus">Qwen-MT-Plus（专用机器翻译·旗舰）</option>
-              <option value="qwen-mt-lite">Qwen-MT-Lite（专用机器翻译·轻量）</option>
+              <option value="qwen3.7-flash">Qwen3.7-Flash（高性价比 · ¥0.2/¥0.8/M）</option>
+              <option value="qwen-mt-flash">Qwen-MT-Flash（专用机器翻译·轻量）</option>
+              <option value="qwen-mt-plus">Qwen-MT-Plus（专用机器翻译·精翻）</option>
+              <option value="qwen-mt-lite">Qwen-MT-Lite（专用机器翻译·经济）</option>
               <option value="qwen-plus">Qwen-Plus（经典主力）</option>
-              <option value="qwen-flash">Qwen-Flash（经典极速）</option>
+              <option value="qwen-flash">Qwen-Flash（经典轻量）</option>
               <option value="qwen-max">Qwen-Max（经典纯非思考）</option>
               <option value="qwen-long">Qwen-Long（超长文档）</option>
               <option value="__custom__">自定义模型名称…</option>
@@ -528,7 +741,7 @@
         <div class="field">
           <label for="qwenThinking">千问思考模式（enable_thinking · qwen-mt 专用翻译模型自动忽略）</label>
           <select id="qwenThinking">
-            <option value="disabled">关闭思考模式（极速默认 · enable_thinking: false）</option>
+            <option value="disabled">关闭思考模式（默认 · enable_thinking: false）</option>
             <option value="enabled">开启深度思考（enable_thinking: true · 适合长难句精翻）</option>
           </select>
         </div>
@@ -644,9 +857,9 @@
           <div class="field">
             <label for="geminiTtsModelPreset">官方最新 Gemini-TTS 模型预设（下拉选择）</label>
             <select id="geminiTtsModelPreset">
-              <option value="gemini-3.8-flash-lite-tts">Gemini 3.8 Flash-Lite TTS（最新默认 · 低延迟原生双语）</option>
-              <option value="gemini-3.8-flash-tts">Gemini 3.8 Flash TTS（最新旗舰 · 录音室质感）</option>
-              <option value="gemini-2.5-flash-preview-tts">Gemini 2.5 Flash Preview TTS（经典高速）</option>
+              <option value="gemini-3.8-flash-lite-tts">Gemini 3.8 Flash-Lite TTS（默认 · 低延迟原生双语）</option>
+              <option value="gemini-3.8-flash-tts">Gemini 3.8 Flash TTS（自然表现力）</option>
+              <option value="gemini-2.5-flash-preview-tts">Gemini 2.5 Flash Preview TTS（经典轻量）</option>
               <option value="gemini-2.5-pro-preview-tts">Gemini 2.5 Pro Preview TTS（经典精读）</option>
               <option value="__custom__">自定义语音模型名称…</option>
             </select>
@@ -675,20 +888,122 @@
 
       <div class="grid-2">
         <div class="field">
-          <label for="voicePersona">统一朗读音色（Chirp 3: HD & Gemini-TTS 通用双语声线）</label>
-          <select id="voicePersona">
-            <optgroup label="双语女声（双引擎原生支持）">
-              <option value="Kore">★ Kore · 中英双语女声 — 温润知性、中英切换自然（默认首选）</option>
-              <option value="Aoede">★ Aoede · 中英双语女声 — 温暖优雅、播客与有声书质感</option>
-              <option value="Leda">Leda · 中英双语女声 — 轻快柔和、适合长文久听</option>
-              <option value="Zephyr">Zephyr · 中英双语女声 — 清亮利落、现代资讯感</option>
-            </optgroup>
-            <optgroup label="双语男声（双引擎原生支持）">
-              <option value="Charon">★ Charon · 中英双语男声 — 沉稳磁性、播客主理人感（男声首选）</option>
-              <option value="Fenrir">Fenrir · 中英双语男声 — 厚重有力、专业讲解与纪录片感</option>
-              <option value="Puck">Puck · 中英双语男声 — 轻快自然、地道日常口语感</option>
-              <option value="Orus">Orus · 中英双语男声 — 克制理性、科技与学术论文感</option>
-            </optgroup>
+          <label id="voicePersonaLabel" for="voicePersonaTrigger">统一朗读音色（Chirp 3: HD & Gemini-TTS 通用双语声线）</label>
+          <input type="hidden" id="voicePersona" value="Kore" />
+          <div id="voicePersonaSelect" class="voice-select">
+            <button
+              type="button"
+              id="voicePersonaTrigger"
+              class="voice-trigger"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-labelledby="voicePersonaLabel"
+            >
+              <span class="voice-trigger-main">
+                <svg class="voice-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path>
+                </svg>
+                <span id="voicePersonaDisplay" class="voice-trigger-text">Kore · 中英双语女声 — 温润知性、中英切换自然</span>
+              </span>
+              <svg class="voice-trigger-caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </button>
+            <div id="voicePersonaMenu" class="voice-menu" role="listbox" aria-labelledby="voicePersonaLabel">
+              <div class="voice-group">
+                <div class="voice-group-label">双语女声 · 双引擎原生支持</div>
+                <button type="button" class="voice-option" role="option" data-voice="Kore" data-label="Kore · 中英双语女声" data-note="温润知性、中英切换自然">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Kore · 中英双语女声</span><span class="voice-option-rec">推荐</span></span>
+                      <span class="voice-option-note">温润知性、中英切换自然</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+                <button type="button" class="voice-option" role="option" data-voice="Aoede" data-label="Aoede · 中英双语女声" data-note="温暖柔和、播客与有声书感">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Aoede · 中英双语女声</span><span class="voice-option-rec">推荐</span></span>
+                      <span class="voice-option-note">温暖柔和、播客与有声书感</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+                <button type="button" class="voice-option" role="option" data-voice="Leda" data-label="Leda · 中英双语女声" data-note="轻快柔和、适合长文久听">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Leda · 中英双语女声</span></span>
+                      <span class="voice-option-note">轻快柔和、适合长文久听</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+                <button type="button" class="voice-option" role="option" data-voice="Zephyr" data-label="Zephyr · 中英双语女声" data-note="清亮利落、现代资讯感">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Zephyr · 中英双语女声</span></span>
+                      <span class="voice-option-note">清亮利落、现代资讯感</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+              </div>
+              <div class="voice-group">
+                <div class="voice-group-label">双语男声 · 双引擎原生支持</div>
+                <button type="button" class="voice-option" role="option" data-voice="Charon" data-label="Charon · 中英双语男声" data-note="沉稳自然、播客主理人感">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Charon · 中英双语男声</span><span class="voice-option-rec">推荐</span></span>
+                      <span class="voice-option-note">沉稳自然、播客主理人感</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+                <button type="button" class="voice-option" role="option" data-voice="Fenrir" data-label="Fenrir · 中英双语男声" data-note="厚重有力、专业讲解与纪录片感">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Fenrir · 中英双语男声</span></span>
+                      <span class="voice-option-note">厚重有力、专业讲解与纪录片感</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+                <button type="button" class="voice-option" role="option" data-voice="Puck" data-label="Puck · 中英双语男声" data-note="轻快自然、日常口语感">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Puck · 中英双语男声</span></span>
+                      <span class="voice-option-note">轻快自然、日常口语感</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+                <button type="button" class="voice-option" role="option" data-voice="Orus" data-label="Orus · 中英双语男声" data-note="克制理性、科技与学术论文感">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Orus · 中英双语男声</span></span>
+                      <span class="voice-option-note">克制理性、科技与学术论文感</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="field">
+          <label for="englishAccent">默认英语口音（GCP Chirp 3: HD / Gemini-TTS）</label>
+          <select id="englishAccent">
+            <option value="en-US">美音 · en-US（默认）</option>
+            <option value="en-GB">英音 · en-GB（英式发音）</option>
           </select>
         </div>
         <div class="field">
@@ -697,15 +1012,17 @@
         </div>
       </div>
 
-      <span id="ttsEngineHint" class="hint">低延迟混读策略：纯中/纯英及句内单个英文词（如 API / Chrome / DeepSeek）走单次极速 MP3 通道；包含连续英文短语的中英混排文本自动并行合成同声线 Chirp 3: HD 音频并在本地毫秒级无缝拼接，零切换割裂感。</span>
+      <span id="ttsVoiceBindingHint" class="hint" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;">三语同声线绑定：cmn-CN-Chirp3-HD-Kore · en-US-Chirp3-HD-Kore · en-GB-Chirp3-HD-Kore</span>
+      <span id="ttsEngineHint" class="hint">三语同声线混读：同一音色无缝覆盖中文（cmn-CN）、美音（en-US）与英音（en-GB）；划词点击音标可直切美音/英音，中英混排自动并发合成同声线 Chirp 3: HD 音频并在本地自然拼接。</span>
 
-      <!-- Dedicated English, Chinese & Mixed Bilingual TTS Test Controls -->
+      <!-- Dedicated US, UK, Chinese & Mixed Bilingual TTS Test Controls (US First) -->
       <div class="tts-test-bar">
-        <span id="ttsTestStatus" class="test-msg">分别点击右侧按钮，试听所选引擎与音色的英文、中文及中英混读效果</span>
+        <span id="ttsTestStatus" class="test-msg">分别点击右侧按钮，试听所选音色的美音、英音、中文及中英混读效果</span>
         <div class="tts-btn-group">
-          <button type="button" id="testTtsEnBtn" class="btn btn-ghost btn-sm">测试英文朗读</button>
-          <button type="button" id="testTtsZhBtn" class="btn btn-ghost btn-sm">测试中文朗读</button>
-          <button type="button" id="testTtsMixBtn" class="btn btn-ghost btn-sm">测试中英混读</button>
+          <button type="button" id="testTtsEnUsBtn" class="btn btn-ghost btn-sm">测试美音</button>
+          <button type="button" id="testTtsEnGbBtn" class="btn btn-ghost btn-sm">测试英音</button>
+          <button type="button" id="testTtsZhBtn" class="btn btn-ghost btn-sm">测试中文</button>
+          <button type="button" id="testTtsMixBtn" class="btn btn-ghost btn-sm">测试混读</button>
         </div>
       </div>
     </section>

@@ -70,7 +70,7 @@
       }
     }
 
-    /* Sticky Liquid Glass Topbar */
+    /* Sticky Translucent Topbar */
     .topbar {
       position: sticky;
       top: 0;
@@ -247,19 +247,18 @@
       color: var(--muted);
     }
     .chip-row {
-      margin-top: 10px;
+      margin-top: 12px;
       display: flex;
       flex-wrap: wrap;
       justify-content: center;
+      align-items: center;
       gap: 8px;
-    }
-    .chip {
       font-size: 12px;
       color: var(--muted);
-      background: var(--well);
-      border: 1px solid var(--border);
-      padding: 5px 11px;
-      border-radius: 10px;
+    }
+    .chip-sep {
+      opacity: 0.45;
+      user-select: none;
     }
     .status-banner {
       display: none;
@@ -333,6 +332,7 @@
       border-bottom: 1px solid var(--border);
       content-visibility: auto;
       contain-intrinsic-size: auto 120px;
+      contain: layout style;
     }
     @media (max-width: 860px) {
       .col-headers, .split-resizer { display: none; }
@@ -422,7 +422,7 @@
       box-shadow: var(--shadow);
     }
 
-    /* Floating Apple Liquid Glass Deep-Explain & TTS Popover (Movable & Resizable) */
+    /* Floating Deep-Explain & TTS Popover (Movable & Resizable) */
     .explain-card {
       position: fixed;
       z-index: 50;
@@ -556,13 +556,137 @@
       background: var(--well);
       border: 1px solid var(--border);
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: space-between;
       gap: 10px;
     }
     .aligned-label { font-size: 10.5px; color: var(--muted); display: block; }
     .aligned-val { font-size: 14px; font-weight: 650; color: var(--text); }
     .aligned-ipa { font-size: 11.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, monospace; margin-left: 6px; }
+    .explain-back-btn {
+      display: none;
+      align-items: center;
+      gap: 3px;
+      border: none;
+      background: transparent;
+      color: var(--accent);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 2px 6px;
+      border-radius: 7px;
+      cursor: pointer;
+      max-width: 110px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .explain-back-btn.visible { display: inline-flex; }
+    .explain-back-btn:hover { background: var(--hover); }
+    .phonetic-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-top: 4px;
+    }
+    .phonetic-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11.5px;
+      line-height: 1.3;
+      padding: 1px 4px;
+      margin-left: -4px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease;
+    }
+    .phonetic-btn:hover { background: var(--hover); color: var(--accent); }
+    .phonetic-tag { font-weight: 600; font-size: 10.5px; }
+    .phonetic-ipa { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+    .etym-box {
+      padding: 8px 0 10px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .etym-toggle {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      text-align: left;
+      transition: color 120ms ease;
+    }
+    .etym-toggle:hover { color: var(--text); }
+    .etym-toggle-left {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .etym-caret {
+      font-size: 10px;
+      opacity: 0.72;
+      transition: transform 140ms ease;
+      flex-shrink: 0;
+    }
+    .etym-toggle.expanded .etym-caret { transform: rotate(180deg); }
+    .etym-body { display: flex; flex-direction: column; gap: 5px; }
+    .etym-formula {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 4px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-body);
+    }
+    .etym-part-root {
+      color: var(--text);
+      font-weight: 650;
+      text-decoration: underline;
+      text-decoration-color: var(--accent);
+      text-underline-offset: 3px;
+      text-decoration-thickness: 1.5px;
+    }
+    .etym-gloss { font-size: 11px; color: var(--muted); }
+    .etym-plus { color: var(--muted); opacity: 0.55; padding: 0 2px; }
+    .etym-mnemonic { font-size: 12px; line-height: 1.55; color: var(--text-body); }
+    .cognate-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--muted);
+      padding-top: 2px;
+    }
+    .cognate-btn {
+      border: none;
+      background: transparent;
+      color: var(--accent);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 1px 4px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background 120ms ease;
+    }
+    .cognate-btn:hover { background: var(--accent-soft); text-decoration: underline; text-underline-offset: 2px; }
+    .cognate-gloss { color: var(--muted); font-weight: 400; margin-left: 2px; }
     .sec-title { font-size: 11px; font-weight: 600; color: var(--muted); margin-bottom: 3px; }
     .ex-item {
       padding: 8px 11px;
@@ -629,10 +753,13 @@
         <h1 id="dropTitle">将 PDF、Word (.docx) 或 TXT 文件拖拽到页面任意位置</h1>
         <p id="dropSubtitle">纯本地离线解析，零文件上传。左侧原文与右侧译文按句严格对齐；任选一侧自动高亮对面对应句词，在右侧译文划词即可触发语境深度释义与统一音色语音朗读。</p>
         <div class="chip-row">
-          <span class="chip">PDF 智能断行修复</span>
-          <span class="chip">DOCX 结构化提取</span>
-          <span class="chip">TXT 自动识别 UTF-8 / GBK</span>
-          <span class="chip">IndexedDB 秒开缓存</span>
+          <span>PDF 智能断行修复</span>
+          <span class="chip-sep" aria-hidden="true">·</span>
+          <span>DOCX 结构化提取</span>
+          <span class="chip-sep" aria-hidden="true">·</span>
+          <span>TXT 自动识别 UTF-8 / GBK</span>
+          <span class="chip-sep" aria-hidden="true">·</span>
+          <span>本地离线缓存</span>
         </div>
       </div>
 
@@ -660,10 +787,11 @@
     </div>
   </div>
 
-  <!-- Contextual Deep-Explain & Speech Liquid Glass Card (Movable & Resizable) -->
+  <!-- Contextual Deep-Explain & Speech Card (Movable & Resizable) -->
   <div id="explainCard" class="explain-card">
     <div id="explainHead" class="explain-head" title="按住拖动窗口位置">
       <div class="explain-word-wrap">
+        <button id="explainBackBtn" class="explain-back-btn" type="button" title="返回上一条释义"></button>
         <span id="explainWord" class="explain-word"></span>
         <span id="explainPos" class="explain-pos" style="display:none"></span>
       </div>

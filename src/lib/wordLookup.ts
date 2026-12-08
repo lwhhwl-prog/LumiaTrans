@@ -1,0 +1,58 @@
+export const ETYMOLOGY_EXPANDED_STORAGE_KEY = 'lumina_etymology_expanded_v1';
+const ETYMOLOGY_PREF_EVENT = 'lumina:etymology-expanded-changed';
+
+export function extractLookupEnglishWord(raw: string): string | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .trim()
+    .replace(/^[\s"'“”‘’()[\]{}<>,.;:!?—–·]+|[\s"'“”‘’()[\]{}<>,.;:!?—–·]+$/g, '');
+  if (!cleaned || /\s/.test(cleaned)) return null;
+  if (!/^[A-Za-z][A-Za-z'-]{1,34}$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+export function isWordEtymologyEligible(word: string | null | undefined): boolean {
+  if (!word) return false;
+  if (word.length < 3) return false;
+  if (/^[A-Z]{2,6}$/.test(word)) return false;
+  return true;
+}
+
+export function loadEtymologyExpandedPref(): boolean {
+  try {
+    return window.localStorage.getItem(ETYMOLOGY_EXPANDED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveEtymologyExpandedPref(expanded: boolean): void {
+  try {
+    window.localStorage.setItem(ETYMOLOGY_EXPANDED_STORAGE_KEY, expanded ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    window.dispatchEvent(new CustomEvent<boolean>(ETYMOLOGY_PREF_EVENT, { detail: expanded }));
+  } catch {
+    // ignore event errors
+  }
+}
+
+export function subscribeEtymologyExpandedPref(listener: (expanded: boolean) => void): () => void {
+  const onCustom = (e: Event) => {
+    const ce = e as CustomEvent<boolean>;
+    if (typeof ce.detail === 'boolean') listener(ce.detail);
+  };
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === ETYMOLOGY_EXPANDED_STORAGE_KEY) {
+      listener(e.newValue === '1');
+    }
+  };
+  window.addEventListener(ETYMOLOGY_PREF_EVENT, onCustom);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    window.removeEventListener(ETYMOLOGY_PREF_EVENT, onCustom);
+    window.removeEventListener('storage', onStorage);
+  };
+}

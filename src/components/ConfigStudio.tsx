@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Volume2, Square, CheckCircle2, AlertCircle, Loader2, PlugZap } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Volume2, Square, CheckCircle2, AlertCircle, Loader2, PlugZap, AudioLines, Check, ChevronDown } from 'lucide-react';
 import {
   DEFAULT_ENDPOINTS,
   DEFAULT_GEMINI_TTS_ENDPOINT,
@@ -13,6 +13,7 @@ import {
   TTS_STYLE_PRESETS,
   UNIFIED_BILINGUAL_VOICES,
   type DeepSeekThinkingMode,
+  type EnglishAccent,
   type QwenThinkingMode,
   type TtsEngineId,
   type ExtensionConfig,
@@ -24,8 +25,8 @@ interface ConfigStudioProps {
   config: ExtensionConfig;
   capabilities: ServerCapabilities | null;
   onChange: (patch: Partial<ExtensionConfig>) => void;
-  onAuditionVoice: (langKey: 'en' | 'zh' | 'mix', text: string, lang: string) => Promise<void>;
-  auditioningLang: 'en' | 'zh' | 'mix' | null;
+  onAuditionVoice: (langKey: 'en-us' | 'en-gb' | 'zh' | 'mix', text: string, lang: string) => Promise<void>;
+  auditioningLang: 'en-us' | 'en-gb' | 'zh' | 'mix' | null;
   ttsEngineLabel: string;
 }
 
@@ -172,11 +173,19 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
     }
   }, [activeEndpointValue, activeModelValue, config.deepseekThinking, config.provider, config.qwenThinking]);
 
-  const handleTestEnTts = useCallback(() => {
+  const handleTestEnUsTts = useCallback(() => {
     onAuditionVoice(
-      'en',
+      'en-us',
       'Precision and restraint turn software into an effortless instrument.',
       'en-US',
+    );
+  }, [onAuditionVoice]);
+
+  const handleTestEnGbTts = useCallback(() => {
+    onAuditionVoice(
+      'en-gb',
+      'Clarity and thoughtful typography make bilingual reading feel remarkably natural.',
+      'en-GB',
     );
   }, [onAuditionVoice]);
 
@@ -188,10 +197,36 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
     );
   }, [onAuditionVoice]);
 
+  const [voiceMenuOpen, setVoiceMenuOpen] = useState(false);
+  const voiceMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!voiceMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (voiceMenuRef.current && !voiceMenuRef.current.contains(e.target as Node)) {
+        setVoiceMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setVoiceMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [voiceMenuOpen]);
+
+  const activeVoiceOption = useMemo(
+    () => UNIFIED_BILINGUAL_VOICES.find((v) => v.id === config.voicePersona) || UNIFIED_BILINGUAL_VOICES[0],
+    [config.voicePersona],
+  );
+
   const handleTestMixTts = useCallback(() => {
     onAuditionVoice(
       'mix',
-      '采用 Apple Liquid Glass 设计语言，让 clarity and tactile precision 融入每一次划词阅读。',
+      '好的工具应当安静克制，让 clarity and focus 融入每一次划词阅读。',
       'zh-CN',
     );
   }, [onAuditionVoice]);
@@ -208,7 +243,7 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
           </p>
         </div>
 
-        {/* Unified Single-Elevation Apple Liquid Glass Configuration Deck */}
+        {/* Unified Single-Elevation Configuration Deck */}
         <div className="crystal-panel rounded-[28px] p-6 sm:p-8 lg:p-10">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-10 lg:gap-14 items-start">
             {/* Left Column: Translation Engine (Gemini / DeepSeek / Qwen / Youdao) */}
@@ -260,11 +295,11 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
                       </div>
                       <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
                         {config.provider === 'bing'
-                          ? '采用微软 Edge 官方免费翻译通道，国内网络直连极速稳定，原生支持双语文档批量整段对齐翻译；已默认固定在划词浮窗底部快捷栏。'
+                          ? '直连微软必应免费通道，国内网络访问稳定，支持双语文档批量整段对齐翻译；已默认固定在划词浮窗底部快捷栏。'
                           : '采用 Google 免费神经机器翻译接口，语感自然流畅；若国内环境无法直连或超过 4.5 秒无响应，系统将自动静默切换为必应翻译并在角落轻量提示。'}
                       </p>
                       <p className="text-[11.5px] text-slate-500 dark:text-slate-400">
-                        划词浮窗底部默认固定「DeepSeek · 有道 · 必应」，点击第 4 格「更多 ▾」或按数字键 1–6 可 0ms 秒切全部引擎。
+                        划词浮窗底部默认固定「DeepSeek · 有道 · 必应」，点击第 4 格「更多 ▾」或按数字键 1–6 可快速切换全部引擎。
                       </p>
                     </div>
                   ) : (
@@ -689,55 +724,184 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
                   </div>
                 )}
 
-                {/* Unified Single Voice Persona Selector (Shared by BOTH Chirp 3: HD and Gemini-TTS) */}
+                {/* Unified Single Voice Persona Selector (Restrained Minimalist Icon Menu, Zero Stars) */}
                 <div className="space-y-4">
-                  <label className="block space-y-1.5">
+                  <div className={`space-y-1.5 relative ${voiceMenuOpen ? 'z-40' : ''}`} ref={voiceMenuRef}>
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                      <span id="voicePersonaLabel" className="text-xs font-medium text-slate-600 dark:text-slate-300">
                         统一双语音色（自动适配纯中文 / 纯英文 / 中英混读）
                       </span>
                       <span className="text-[11px] font-mono text-slate-400">
                         {config.ttsEngine === 'gemini-tts' ? 'Gemini Prebuilt Voice' : 'Chirp 3: HD'}
                       </span>
                     </div>
-                    <select
-                      value={config.voicePersona}
-                      onChange={(e) => onChange({ voicePersona: e.target.value })}
-                      className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-sm text-slate-900 dark:text-white"
-                    >
-                      <optgroup label="女声（Chirp 3: HD & Gemini-TTS 通用）">
-                        {FEMALE_VOICES.map((v) => (
-                          <option key={v.id} value={v.id} className="bg-white dark:bg-slate-900">
-                            {v.recommended ? '★ ' : ''}{v.label} — {v.note}
-                          </option>
-                        ))}
-                      </optgroup>
-                      <optgroup label="男声（Chirp 3: HD & Gemini-TTS 通用）">
-                        {MALE_VOICES.map((v) => (
-                          <option key={v.id} value={v.id} className="bg-white dark:bg-slate-900">
-                            {v.recommended ? '★ ' : ''}{v.label} — {v.note}
-                          </option>
-                        ))}
-                      </optgroup>
-                    </select>
-                  </label>
+                    <div className="relative">
+                      <button
+                        type="button"
+                        aria-haspopup="listbox"
+                        aria-expanded={voiceMenuOpen}
+                        aria-labelledby="voicePersonaLabel"
+                        onClick={() => setVoiceMenuOpen((v) => !v)}
+                        className="liquid-input w-full rounded-xl px-3.5 py-2.5 text-left flex items-center justify-between gap-3 cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <AudioLines
+                            className="w-4 h-4 shrink-0 text-slate-500 dark:text-slate-400"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate text-sm text-slate-900 dark:text-white">
+                            <span className="font-medium">{activeVoiceOption.label}</span>
+                            <span className="text-slate-400 dark:text-slate-500 mx-1.5">—</span>
+                            <span className="text-xs text-slate-500 dark:text-slate-400">{activeVoiceOption.note}</span>
+                          </span>
+                        </span>
+                        <ChevronDown
+                          className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-150 ${
+                            voiceMenuOpen ? 'rotate-180' : ''
+                          }`}
+                          strokeWidth={1.8}
+                          aria-hidden="true"
+                        />
+                      </button>
+
+                      {voiceMenuOpen && (
+                        <div
+                          role="listbox"
+                          aria-labelledby="voicePersonaLabel"
+                          className="crystal-scroll absolute left-0 right-0 top-[calc(100%+6px)] z-50 rounded-2xl p-1.5 max-h-[320px] overflow-y-auto overscroll-contain bg-white/[0.985] dark:bg-[#141a26]/[0.985] backdrop-blur-2xl border border-slate-900/[0.12] dark:border-white/[0.16] shadow-[0_20px_48px_-12px_rgba(15,23,42,0.24),0_4px_12px_-2px_rgba(15,23,42,0.08)] dark:shadow-[0_24px_56px_-12px_rgba(0,0,0,0.72),0_4px_14px_-2px_rgba(0,0,0,0.42)]"
+                        >
+                          {[
+                            { title: '女声 · Chirp 3: HD & Gemini-TTS', items: FEMALE_VOICES },
+                            { title: '男声 · Chirp 3: HD & Gemini-TTS', items: MALE_VOICES },
+                          ].map((group, gIdx) => (
+                            <div key={group.title} className={gIdx > 0 ? 'mt-1.5 pt-1.5 border-t border-slate-900/[0.06] dark:border-white/[0.08]' : ''}>
+                              <div className="px-2.5 py-1 text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                                {group.title}
+                              </div>
+                              <div className="space-y-0.5">
+                                {group.items.map((v) => {
+                                  const isSelected = config.voicePersona === v.id;
+                                  return (
+                                    <button
+                                      key={v.id}
+                                      type="button"
+                                      role="option"
+                                      aria-selected={isSelected}
+                                      onClick={() => {
+                                        onChange({ voicePersona: v.id });
+                                        setVoiceMenuOpen(false);
+                                      }}
+                                      className={`w-full px-2.5 py-2 rounded-xl text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                                        isSelected
+                                          ? 'bg-[#0071e3]/[0.09] dark:bg-[#4ea5ff]/[0.14]'
+                                          : 'hover:bg-slate-900/[0.045] dark:hover:bg-white/[0.06]'
+                                      }`}
+                                    >
+                                      <span className="flex items-center gap-2.5 min-w-0">
+                                        <AudioLines
+                                          className={`w-3.5 h-3.5 shrink-0 ${
+                                            isSelected
+                                              ? 'text-[#0071e3] dark:text-[#60aeff]'
+                                              : 'text-slate-400 dark:text-slate-500'
+                                          }`}
+                                          strokeWidth={1.75}
+                                          aria-hidden="true"
+                                        />
+                                        <span className="min-w-0">
+                                          <span className="flex items-center gap-2">
+                                            <span
+                                              className={`text-[13px] ${
+                                                isSelected
+                                                  ? 'font-semibold text-[#0071e3] dark:text-[#60aeff]'
+                                                  : 'font-medium text-slate-800 dark:text-slate-100'
+                                              }`}
+                                            >
+                                              {v.label}
+                                            </span>
+                                            {v.recommended && (
+                                              <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                                                推荐
+                                              </span>
+                                            )}
+                                          </span>
+                                          <span className="block text-[11.5px] text-slate-500 dark:text-slate-400 truncate">
+                                            {v.note}
+                                          </span>
+                                        </span>
+                                      </span>
+                                      {isSelected && (
+                                        <Check
+                                          className="w-3.5 h-3.5 shrink-0 text-[#0071e3] dark:text-[#60aeff]"
+                                          strokeWidth={2.2}
+                                          aria-hidden="true"
+                                        />
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Default English Accent Switcher (US first, UK second) for Trilingual Seamless Voice */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                        默认英语口音（同时作用于纯英与中英混读）
+                      </span>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {config.englishAccent === 'en-GB' ? 'en-GB · 英音' : 'en-US · 美音'}
+                      </span>
+                    </div>
+                    <div className="liquid-segment grid grid-cols-2 gap-1 p-1 rounded-xl" role="radiogroup" aria-label="选择默认英语口音">
+                      {(
+                        [
+                          { id: 'en-US' as EnglishAccent, label: '美音 · en-US' },
+                          { id: 'en-GB' as EnglishAccent, label: '英音 · en-GB' },
+                        ]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={config.englishAccent === opt.id}
+                          onClick={() => onChange({ englishAccent: opt.id })}
+                          className={`py-2 px-2.5 rounded-lg text-xs font-medium transition-all duration-150 whitespace-nowrap cursor-pointer ${
+                            config.englishAccent === opt.id
+                              ? 'liquid-segment-active'
+                              : 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
                   {config.ttsEngine === 'gemini-tts' ? (
                     <div className="liquid-well rounded-xl px-4 py-3 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400 space-y-1">
                       <div className="font-medium text-slate-800 dark:text-slate-200">
-                        Gemini-TTS 原生端到端双语合成（<code className="font-mono">{config.geminiTtsModel}</code> · <code className="font-mono">{config.voicePersona}</code>）
+                        Gemini-TTS 原生端到端三语合成（<code className="font-mono">{config.geminiTtsModel}</code> · <code className="font-mono">{config.voicePersona}</code>）
                       </div>
                       <p>
-                        单次请求即可在统一声线下自然完成纯中、纯英及复杂中英混读；导出 Chrome 插件后<strong>默认自动复用 Gemini API Key</strong>（无需重复填写，也可单独配置专用 Key），并自动兼容 Gemini 3.8 原生 WAV 与 Gemini 2.5 PCM 音频流。
+                        单次请求即可在统一声线下自然完成中文、美音、英音及中英混读；导出 Chrome 插件后<strong>默认自动复用 Gemini API Key</strong>，划词音标支持美/英即时点听切换。
                       </p>
                     </div>
                   ) : (
                     <div className="liquid-well rounded-xl px-4 py-3 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400 space-y-1">
                       <div className="font-medium text-slate-800 dark:text-slate-200">
-                        低延时中英混读架构（自动映射 <code className="font-mono">cmn-CN / en-US-Chirp3-HD-{config.voicePersona}</code>）
+                        中美英三语同声线架构（Chirp 3: HD · <code className="font-mono">{config.voicePersona}</code>）
                       </div>
+                      <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                        cmn-CN-Chirp3-HD-{config.voicePersona} · en-US-Chirp3-HD-{config.voicePersona} · en-GB-Chirp3-HD-{config.voicePersona}
+                      </p>
                       <p>
-                        纯中、纯英或含单个英文词的中文句走<strong>单次直出快车道</strong>；遇到多词英文短语或英文夹中文时，自动切分并<strong>全并发请求同一说话人声线</strong>，本地执行静音裁剪与响度均衡无缝拼接，确保同音色、地道口音且总延时接近单次请求。
+                        自动绑定普通话、美式与英式三套同说话人高保真声线；中英混排时并发合成并本地均衡拼接，划词音标区可随时点听美音或英音。
                       </p>
                     </div>
                   )}
@@ -767,30 +931,47 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
                   </div>
                 </div>
 
-                {/* Dedicated English, Chinese & Mixed Bilingual TTS Test Buttons */}
+                {/* Dedicated US, UK, Chinese & Mixed Bilingual TTS Test Buttons (US first) */}
                 <div className="pt-4 border-t border-slate-900/[0.06] dark:border-white/[0.08] space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     <button
                       type="button"
-                      onClick={handleTestEnTts}
-                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
-                        auditioningLang === 'en'
+                      onClick={handleTestEnUsTts}
+                      className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-2.5 rounded-xl text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
+                        auditioningLang === 'en-us'
                           ? 'liquid-btn-primary'
                           : 'bg-slate-950 text-white hover:bg-slate-800 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-100'
                       }`}
                     >
-                      {auditioningLang === 'en' ? (
+                      {auditioningLang === 'en-us' ? (
                         <Square className="w-3.5 h-3.5 fill-current" />
                       ) : (
                         <Volume2 className="w-3.5 h-3.5" />
                       )}
-                      <span>{auditioningLang === 'en' ? '停止英文' : '测试英文朗读'}</span>
+                      <span>{auditioningLang === 'en-us' ? '停止美音' : '测试美音'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleTestEnGbTts}
+                      className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-2.5 rounded-xl text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
+                        auditioningLang === 'en-gb'
+                          ? 'liquid-btn-primary'
+                          : 'liquid-btn-glass text-slate-900 dark:text-white hover:text-[#0071e3] dark:hover:text-[#60aeff]'
+                      }`}
+                    >
+                      {auditioningLang === 'en-gb' ? (
+                        <Square className="w-3.5 h-3.5 fill-current" />
+                      ) : (
+                        <Volume2 className="w-3.5 h-3.5" />
+                      )}
+                      <span>{auditioningLang === 'en-gb' ? '停止英音' : '测试英音'}</span>
                     </button>
 
                     <button
                       type="button"
                       onClick={handleTestZhTts}
-                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
+                      className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-2.5 rounded-xl text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
                         auditioningLang === 'zh'
                           ? 'liquid-btn-primary'
                           : 'liquid-btn-glass text-slate-900 dark:text-white hover:text-[#0071e3] dark:hover:text-[#60aeff]'
@@ -801,13 +982,13 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
                       ) : (
                         <Volume2 className="w-3.5 h-3.5" />
                       )}
-                      <span>{auditioningLang === 'zh' ? '停止中文' : '测试中文朗读'}</span>
+                      <span>{auditioningLang === 'zh' ? '停止中文' : '测试中文'}</span>
                     </button>
 
                     <button
                       type="button"
                       onClick={handleTestMixTts}
-                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
+                      className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-2.5 rounded-xl text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
                         auditioningLang === 'mix'
                           ? 'liquid-btn-primary'
                           : 'liquid-btn-glass text-slate-900 dark:text-white hover:text-[#0071e3] dark:hover:text-[#60aeff]'
@@ -818,25 +999,29 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
                       ) : (
                         <Volume2 className="w-3.5 h-3.5" />
                       )}
-                      <span>{auditioningLang === 'mix' ? '停止混读' : '测试中英混读'}</span>
+                      <span>{auditioningLang === 'mix' ? '停止混读' : '测试混读'}</span>
                     </button>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-slate-500 dark:text-slate-400">
                     <span>
-                      {auditioningLang === 'en'
+                      {auditioningLang === 'en-us'
                         ? config.ttsEngine === 'gemini-tts'
-                          ? `正在试听英文：${config.geminiTtsModel} · ${config.voicePersona}`
-                          : `正在试听英文：en-US-Chirp3-HD-${config.voicePersona}`
-                        : auditioningLang === 'zh'
+                          ? `正在试听美音：${config.geminiTtsModel} · ${config.voicePersona}`
+                          : `正在试听美音：en-US-Chirp3-HD-${config.voicePersona}`
+                        : auditioningLang === 'en-gb'
                           ? config.ttsEngine === 'gemini-tts'
-                            ? `正在试听中文：${config.geminiTtsModel} · ${config.voicePersona}`
-                            : `正在试听中文：cmn-CN-Chirp3-HD-${config.voicePersona}`
-                          : auditioningLang === 'mix'
+                            ? `正在试听英音：${config.geminiTtsModel} · ${config.voicePersona}`
+                            : `正在试听英音：en-GB-Chirp3-HD-${config.voicePersona}`
+                          : auditioningLang === 'zh'
                             ? config.ttsEngine === 'gemini-tts'
-                              ? `正在试听中英混读：${config.geminiTtsModel} · ${config.voicePersona}`
-                              : `正在试听中英混读：Chirp 3: HD · ${config.voicePersona}`
-                            : `当前朗读引擎：${ttsEngineLabel}`}
+                              ? `正在试听中文：${config.geminiTtsModel} · ${config.voicePersona}`
+                              : `正在试听中文：cmn-CN-Chirp3-HD-${config.voicePersona}`
+                            : auditioningLang === 'mix'
+                              ? config.ttsEngine === 'gemini-tts'
+                                ? `正在试听中英混读：${config.geminiTtsModel} · ${config.voicePersona}`
+                                : `正在试听中英混读：cmn-CN + ${config.englishAccent}-Chirp3-HD-${config.voicePersona}`
+                              : `当前朗读引擎：${ttsEngineLabel}`}
                     </span>
                     <span className="font-mono text-[11px] text-slate-400">
                       {config.ttsEngine === 'gemini-tts'

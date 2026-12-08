@@ -38,6 +38,16 @@
   let mouseUpTimer = null;
   let activeDragCleanup = null;
   let savedCardSize = { width: 376, height: null };
+  let etymologyExpanded = false;
+  let wordInsightsSeq = 0;
+  let wordTrail = [];
+  let currentWordInsights = {
+    word: '',
+    phoneticUs: '',
+    phoneticUk: '',
+    etymology: null,
+    loadingEtymology: false
+  };
   try {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.getVoices();
@@ -52,6 +62,12 @@
     targetLang: 'zh-CN',
     provider: 'deepseek'
   };
+
+  function extractLookupEnglishWord(raw) {
+    const cleaned = String(raw || '').trim().replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, '');
+    if (!cleaned || cleaned.length < 2 || cleaned.length > 36) return '';
+    return /^[A-Za-z]+(?:-[A-Za-z]+)?$/.test(cleaned) ? cleaned : '';
+  }
 
   function isContextValid() {
     try {
@@ -94,12 +110,16 @@
   function loadSettings() {
     if (!isContextValid()) return;
     try {
-      chrome.storage.local.get(['luminaSettings', 'luminaCardSize'], (res) => {
+      chrome.storage.local.get(['luminaSettings', 'luminaCardSize', 'luminaEtymologyExpanded'], (res) => {
         if (chrome.runtime.lastError) return;
         settingsLoaded = true;
         if (res?.luminaSettings) {
           settings = { ...settings, ...res.luminaSettings };
           applyTheme();
+        }
+        if (typeof res?.luminaEtymologyExpanded === 'boolean') {
+          etymologyExpanded = res.luminaEtymologyExpanded;
+          renderWordEtymologySection();
         }
         if (res?.luminaCardSize && typeof res.luminaCardSize === 'object') {
           const w = Number(res.luminaCardSize.width);
@@ -113,6 +133,16 @@
       });
     } catch {
       // ignore invalidated context
+    }
+  }
+
+  function persistEtymologyExpanded(val) {
+    etymologyExpanded = Boolean(val);
+    if (!isContextValid()) return;
+    try {
+      chrome.storage.local.set({ luminaEtymologyExpanded: etymologyExpanded });
+    } catch {
+      // ignore
     }
   }
 
@@ -138,10 +168,15 @@
   }
 
   const handleStorageChange = (changes, area) => {
-    if (area === 'local' && changes.luminaSettings?.newValue) {
+    if (area !== 'local') return;
+    if (changes.luminaSettings?.newValue) {
       settingsLoaded = true;
       settings = { ...settings, ...changes.luminaSettings.newValue };
       applyTheme();
+    }
+    if (typeof changes.luminaEtymologyExpanded?.newValue === 'boolean') {
+      etymologyExpanded = changes.luminaEtymologyExpanded.newValue;
+      renderWordEtymologySection();
     }
   };
   try {
@@ -417,12 +452,222 @@
       gap: 10px;
     }
 
-    .lumina-source-text {
+    .lumina-source-col {
       flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .lumina-source-text {
       font-size: 13px;
       line-height: 1.55;
       color: var(--text-secondary);
       word-break: break-word;
+    }
+
+    .lumina-back-btn {
+      display: none;
+      align-items: center;
+      gap: 3px;
+      border: none;
+      background: transparent;
+      color: var(--accent);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 2px 6px;
+      border-radius: 7px;
+      cursor: pointer;
+      max-width: 112px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      transition: background 140ms ease;
+    }
+
+    .lumina-back-btn.visible {
+      display: inline-flex;
+    }
+
+    .lumina-back-btn:hover {
+      background: var(--btn-hover);
+    }
+
+    .lumina-phonetic-row {
+      display: none;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-top: 1px;
+    }
+
+    .lumina-phonetic-row.visible {
+      display: flex;
+    }
+
+    .lumina-phonetic-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 11.5px;
+      line-height: 1.3;
+      padding: 1px 4px;
+      margin-left: -4px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 140ms ease, color 140ms ease;
+    }
+
+    .lumina-phonetic-btn:hover,
+    .lumina-phonetic-btn.active {
+      background: var(--btn-hover);
+      color: var(--accent);
+    }
+
+    .lumina-phonetic-tag {
+      font-weight: 600;
+      font-size: 10.5px;
+      opacity: 0.9;
+    }
+
+    .lumina-phonetic-ipa {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+    }
+
+    .lumina-etym-box {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 8px;
+      border-top: 1px solid var(--divider);
+    }
+
+    .lumina-etym-box.visible {
+      display: flex;
+    }
+
+    .lumina-etym-toggle {
+      width: 100%;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 2px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      text-align: left;
+      transition: color 140ms ease;
+    }
+
+    .lumina-etym-toggle:hover {
+      color: var(--text-primary);
+    }
+
+    .lumina-etym-toggle-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .lumina-etym-caret {
+      font-size: 10px;
+      opacity: 0.72;
+      transition: transform 140ms ease;
+      flex-shrink: 0;
+    }
+
+    .lumina-etym-toggle.expanded .lumina-etym-caret {
+      transform: rotate(180deg);
+    }
+
+    .lumina-etym-body {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding-left: 2px;
+    }
+
+    .lumina-etym-formula {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 4px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-secondary);
+    }
+
+    .lumina-etym-part-root {
+      color: var(--text-primary);
+      font-weight: 600;
+      text-decoration: underline;
+      text-decoration-color: var(--accent);
+      text-underline-offset: 3px;
+      text-decoration-thickness: 1.5px;
+    }
+
+    .lumina-etym-gloss {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .lumina-etym-plus {
+      color: var(--text-muted);
+      opacity: 0.6;
+      padding: 0 2px;
+    }
+
+    .lumina-etym-mnemonic {
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--text-secondary);
+    }
+
+    .lumina-cognate-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      padding-top: 2px;
+    }
+
+    .lumina-cognate-btn {
+      border: none;
+      background: transparent;
+      color: var(--accent);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 1px 4px;
+      border-radius: 5px;
+      cursor: pointer;
+      transition: background 140ms ease;
+    }
+
+    .lumina-cognate-btn:hover {
+      background: var(--accent-soft);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    .lumina-cognate-gloss {
+      color: var(--text-muted);
+      font-weight: 400;
+      margin-left: 2px;
     }
 
     .lumina-divider {
@@ -717,7 +962,7 @@
   }
 
   const ICONS = {
-    spark: ['M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z'],
+    translate: ['M5 8l6 6', 'M4 14l6-6 2-3', 'M2 5h12', 'M7 2h1', 'M22 22l-5-10-5 10', 'M14 18h6'],
     speaker: ['M11 5L6 9H2v6h4l5 4V5z', 'M15.54 8.46a5 5 0 0 1 0 7.07', 'M19.07 4.93a10 10 0 0 1 0 14.14'],
     stop: ['M6 6h12v12H6z'],
     copy: ['M9 9h11v11H9z', 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'],
@@ -725,10 +970,11 @@
     pin: ['M12 17v5', 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1h1V4H7v2h1a1 1 0 0 1 1 1v3.76z'],
     settings: ['M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z'],
     book: ['M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z', 'M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z'],
+    back: ['M19 12H5', 'M12 19l-7-7 7-7'],
     close: ['M18 6L6 18', 'M6 6l12 12']
   };
 
-  let rootEl, langMetaEl, sourceTextEl, targetContainerEl, sourceSpeakBtn, targetSpeakBtn, copyBtn, pinBtn, youdaoDictLink, ttsHintEl, moreTriggerBtn, moreTriggerLabelEl, moreMenuEl, providerSwitchEl;
+  let rootEl, backTrailBtn, langMetaEl, sourceTextEl, phoneticRowEl, etymBoxEl, targetContainerEl, sourceSpeakBtn, targetSpeakBtn, copyBtn, pinBtn, youdaoDictLink, ttsHintEl, moreTriggerBtn, moreTriggerLabelEl, moreMenuEl, providerSwitchEl;
   let providerBtns = {};
   let moreMenuBtns = {};
   let moreMenuOpen = false;
@@ -784,7 +1030,7 @@
     triggerBtn = document.createElement('button');
     triggerBtn.className = 'lumina-trigger';
     triggerBtn.title = 'Lumina 翻译';
-    triggerBtn.appendChild(createSvg(ICONS.spark, 16));
+    triggerBtn.appendChild(createSvg(ICONS.translate, 16));
     triggerBtn.addEventListener('mousedown', (e) => e.stopPropagation());
     triggerBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -793,7 +1039,7 @@
     });
     rootEl.appendChild(triggerBtn);
 
-    // Main Apple Crystal Popover Card
+    // Main Translation Popover Card
     cardEl = document.createElement('div');
     cardEl.className = 'lumina-card';
     cardEl.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -809,6 +1055,15 @@
     brand.textContent = 'Lumina';
     const dot = document.createElement('span');
     dot.textContent = '·';
+    backTrailBtn = document.createElement('button');
+    backTrailBtn.type = 'button';
+    backTrailBtn.className = 'lumina-back-btn';
+    backTrailBtn.title = '返回上一个词（快捷键 Alt+←）';
+    backTrailBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      stepBackWordTrail();
+    });
+
     langMetaEl = document.createElement('button');
     langMetaEl.className = 'lumina-lang-btn';
     langMetaEl.title = '点击快速切换中英文翻译方向';
@@ -820,7 +1075,7 @@
       const nextText = currentState.translatedText || currentState.sourceText;
       if (nextText) runTranslation(nextText, currentState.provider, nextTarget);
     });
-    meta.append(brand, dot, langMetaEl);
+    meta.append(backTrailBtn, brand, dot, langMetaEl);
 
     const actions = document.createElement('div');
     actions.className = 'lumina-actions';
@@ -882,8 +1137,14 @@
 
     const sourceBlock = document.createElement('div');
     sourceBlock.className = 'lumina-block';
+    const sourceCol = document.createElement('div');
+    sourceCol.className = 'lumina-source-col';
     sourceTextEl = document.createElement('div');
     sourceTextEl.className = 'lumina-source-text';
+    phoneticRowEl = document.createElement('div');
+    phoneticRowEl.className = 'lumina-phonetic-row';
+    sourceCol.append(sourceTextEl, phoneticRowEl);
+
     sourceSpeakBtn = document.createElement('button');
     sourceSpeakBtn.className = 'lumina-icon-btn';
     sourceSpeakBtn.title = 'Google Cloud TTS 朗读原文';
@@ -892,7 +1153,7 @@
       e.stopPropagation();
       speakText('source');
     });
-    sourceBlock.append(sourceTextEl, sourceSpeakBtn);
+    sourceBlock.append(sourceCol, sourceSpeakBtn);
 
     const divider = document.createElement('div');
     divider.className = 'lumina-divider';
@@ -911,7 +1172,10 @@
     });
     targetBlock.append(targetContainerEl, targetSpeakBtn);
 
-    body.append(sourceBlock, divider, targetBlock);
+    etymBoxEl = document.createElement('div');
+    etymBoxEl.className = 'lumina-etym-box';
+
+    body.append(sourceBlock, divider, targetBlock, etymBoxEl);
 
     // Footer (Plan A Quick Provider Switcher: 3 Pinned + Smart Overflow Menu)
     const footer = document.createElement('div');
@@ -955,7 +1219,7 @@
     });
     providerSwitchEl.appendChild(moreTriggerBtn);
 
-    // Upward 2-column Apple Liquid Glass menu
+    // Upward 2-column engine menu
     moreMenuEl = document.createElement('div');
     moreMenuEl.className = 'lumina-more-menu';
     moreMenuEl.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -1304,6 +1568,9 @@
       targetSpeakBtn.classList.remove('active');
       targetSpeakBtn.replaceChildren(createSvg(ICONS.speaker, 15));
     }
+    if (phoneticRowEl) {
+      phoneticRowEl.querySelectorAll('.lumina-phonetic-btn.active').forEach((b) => b.classList.remove('active'));
+    }
     activeAudioRole = null;
   }
 
@@ -1406,14 +1673,29 @@
       // ignore
     }
     const voices = window.speechSynthesis.getVoices();
-    const pickVoice = (prefix) =>
-      voices.find(
-        (v) =>
-          v.lang.toLowerCase().startsWith(prefix) &&
-          /natural|enhanced|google|samantha|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i.test(v.name)
-      ) || voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+    const pickVoice = (targetLang) => {
+      const lower = String(targetLang || 'en-US').toLowerCase();
+      const qualityRe = /natural|enhanced|google|daniel|serena|martha|samantha|alex|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i;
+      if (!lower.startsWith('zh')) {
+        const exactCode = lower === 'en-gb' ? 'en-gb' : 'en-us';
+        return (
+          voices.find((v) => v.lang.toLowerCase().replace('_', '-').startsWith(exactCode) && qualityRe.test(v.name)) ||
+          voices.find((v) => v.lang.toLowerCase().replace('_', '-').startsWith(exactCode)) ||
+          voices.find((v) => v.lang.toLowerCase().startsWith('en') && qualityRe.test(v.name)) ||
+          voices.find((v) => v.lang.toLowerCase().startsWith('en'))
+        );
+      }
+      return (
+        voices.find((v) => v.lang.toLowerCase().startsWith('zh') && qualityRe.test(v.name)) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('zh'))
+      );
+    };
 
-    const fallbackLang = (meta?.lang || lang || (/[\u4e00-\u9fff]/.test(text) ? 'zh-CN' : 'en-US'));
+    const defaultEnAccent = settings.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+    const fallbackLang =
+      meta?.lang ||
+      lang ||
+      (/[\u4e00-\u9fff]/.test(text) ? 'zh-CN' : defaultEnAccent);
     const queue =
       Array.isArray(meta?.segments) && meta.segments.length > 0
         ? meta.segments
@@ -1423,11 +1705,16 @@
     activeUtterances = [];
     queue.forEach((seg, idx) => {
       const utter = new SpeechSynthesisUtterance(seg.text);
-      const targetLang = seg.lang && seg.lang.startsWith('zh') ? 'zh-CN' : 'en-US';
-      const prefix = targetLang.startsWith('zh') ? 'zh' : 'en';
+      const targetLang = seg.lang && seg.lang.startsWith('zh')
+        ? 'zh-CN'
+        : seg.lang === 'en-GB'
+          ? 'en-GB'
+          : seg.lang === 'en-US'
+            ? 'en-US'
+            : (fallbackLang === 'en-GB' ? 'en-GB' : defaultEnAccent);
       utter.lang = targetLang;
       utter.rate = rate;
-      const preferred = pickVoice(prefix);
+      const preferred = pickVoice(targetLang);
       if (preferred) utter.voice = preferred;
       utter.onend = () => {
         activeUtterances = activeUtterances.filter((u) => u !== utter);
@@ -1444,7 +1731,9 @@
 
   async function speakText(role) {
     const text = role === 'source' ? currentState.sourceText : currentState.translatedText;
-    const lang = role === 'source' ? currentState.sourceLang : currentState.targetLang;
+    const rawLang = role === 'source' ? currentState.sourceLang : currentState.targetLang;
+    const defaultEnAccent = settings.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+    const lang = rawLang && rawLang.startsWith('zh') ? 'zh-CN' : defaultEnAccent;
     if (!text) return;
 
     if (activeAudioRole === role) {
@@ -1462,7 +1751,7 @@
     btn.replaceChildren(createSvg(ICONS.stop, 13));
 
     safeSendMessage(
-      { type: 'LUMINA_TTS', payload: { text, lang } },
+      { type: 'LUMINA_TTS', payload: { text, lang, englishAccent: defaultEnAccent } },
       async (response) => {
         if (reqId !== speechRequestSeq) return;
         if (!response?.ok) {
@@ -1483,6 +1772,40 @@
           await playSynthesizedAudio(response.data.audioContent, response.data.mimeType, reqId);
         } catch {
           speakWithSystemTts(text, lang, null, reqId);
+        }
+      }
+    );
+  }
+
+  async function speakAccentWord(word, accent, btnEl) {
+    if (!word) return;
+    const roleKey = `accent-${accent}`;
+    if (activeAudioRole === roleKey) {
+      stopAudio();
+      return;
+    }
+    stopAudio();
+    unlockAudioContextSync();
+    const reqId = speechRequestSeq;
+    activeAudioRole = roleKey;
+    if (btnEl) btnEl.classList.add('active');
+
+    safeSendMessage(
+      { type: 'LUMINA_TTS', payload: { text: word, lang: accent, englishAccent: accent } },
+      async (response) => {
+        if (reqId !== speechRequestSeq) return;
+        if (!response?.ok) {
+          speakWithSystemTts(word, accent, null, reqId);
+          return;
+        }
+        if (response.data?.fallbackToSystemTts || !response.data?.audioContent) {
+          speakWithSystemTts(word, accent, response.data, reqId);
+          return;
+        }
+        try {
+          await playSynthesizedAudio(response.data.audioContent, response.data.mimeType, reqId);
+        } catch {
+          speakWithSystemTts(word, accent, null, reqId);
         }
       }
     );
@@ -1526,8 +1849,255 @@
     targetContainerEl.replaceChildren(wrap);
   }
 
-  function runTranslation(text, providerOverride, targetLangOverride) {
+  function updateBackTrailButton() {
+    if (!backTrailBtn) return;
+    if (wordTrail.length > 0) {
+      const prevWord = wordTrail[wordTrail.length - 1];
+      backTrailBtn.replaceChildren(createSvg(ICONS.back, 12), document.createTextNode(prevWord));
+      backTrailBtn.classList.add('visible');
+    } else {
+      backTrailBtn.textContent = '';
+      backTrailBtn.classList.remove('visible');
+    }
+  }
+
+  function stepBackWordTrail() {
+    if (wordTrail.length === 0) return;
+    const prevWord = wordTrail.pop();
+    updateBackTrailButton();
+    if (prevWord) {
+      runTranslation(prevWord, undefined, undefined, { keepTrail: true });
+    }
+  }
+
+  function jumpToCognateWord(nextWord) {
+    const clean = extractLookupEnglishWord(nextWord);
+    if (!clean) return;
+    if (currentState.sourceText && currentState.sourceText.toLowerCase() !== clean.toLowerCase()) {
+      wordTrail.push(currentState.sourceText);
+      if (wordTrail.length > 8) wordTrail.shift();
+    }
+    updateBackTrailButton();
+    runTranslation(clean, undefined, 'zh-CN', { keepTrail: true });
+  }
+
+  function renderPhoneticStrip() {
+    if (!phoneticRowEl) return;
+    const { word, phoneticUs, phoneticUk } = currentWordInsights;
+    if (!word || (!phoneticUs && !phoneticUk)) {
+      phoneticRowEl.textContent = '';
+      phoneticRowEl.classList.remove('visible');
+      return;
+    }
+    phoneticRowEl.textContent = '';
+    // US FIRST, UK SECOND (explicit user requirement)
+    const items = [];
+    if (phoneticUs) items.push({ label: '美', accent: 'en-US', ipa: phoneticUs });
+    if (phoneticUk) items.push({ label: '英', accent: 'en-GB', ipa: phoneticUk });
+    items.forEach((item) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lumina-phonetic-btn';
+      btn.title = `点击朗读${item.label}式发音 (${item.accent})`;
+      const tag = document.createElement('span');
+      tag.className = 'lumina-phonetic-tag';
+      tag.textContent = item.label;
+      const ipa = document.createElement('span');
+      ipa.className = 'lumina-phonetic-ipa';
+      ipa.textContent = item.ipa;
+      btn.append(createSvg(ICONS.speaker, 12), tag, ipa);
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        speakAccentWord(word, item.accent, btn);
+      });
+      phoneticRowEl.appendChild(btn);
+    });
+    phoneticRowEl.classList.add('visible');
+  }
+
+  function renderWordEtymologySection() {
+    if (!etymBoxEl) return;
+    const word = currentWordInsights.word;
+    if (!word) {
+      etymBoxEl.textContent = '';
+      etymBoxEl.classList.remove('visible');
+      return;
+    }
+    etymBoxEl.textContent = '';
+    etymBoxEl.classList.add('visible');
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = `lumina-etym-toggle${etymologyExpanded ? ' expanded' : ''}`;
+    toggle.setAttribute('aria-expanded', etymologyExpanded ? 'true' : 'false');
+
+    const left = document.createElement('span');
+    left.className = 'lumina-etym-toggle-left';
+    const previewFormula =
+      currentWordInsights.etymology?.parts?.length > 0
+        ? currentWordInsights.etymology.parts.map((p) => p.text).join(' + ')
+        : '';
+    left.textContent = etymologyExpanded
+      ? '词根词缀记忆法'
+      : previewFormula
+        ? `词根词缀 · ${previewFormula}`
+        : '词根词缀记忆法 · 点击展开';
+
+    const caret = document.createElement('span');
+    caret.className = 'lumina-etym-caret';
+    caret.textContent = '▾';
+    toggle.append(left, caret);
+    toggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const nextExpanded = !etymologyExpanded;
+      persistEtymologyExpanded(nextExpanded);
+      if (nextExpanded && !currentWordInsights.etymology && !currentWordInsights.loadingEtymology) {
+        fetchWordInsightsForCard(word, true);
+      } else {
+        renderWordEtymologySection();
+      }
+    });
+    etymBoxEl.appendChild(toggle);
+
+    if (!etymologyExpanded) return;
+
+    const body = document.createElement('div');
+    body.className = 'lumina-etym-body';
+
+    if (currentWordInsights.loadingEtymology && !currentWordInsights.etymology) {
+      const sk = document.createElement('div');
+      sk.className = 'lumina-skeleton';
+      sk.style.width = '76%';
+      body.appendChild(sk);
+    } else if (currentWordInsights.etymology) {
+      const etym = currentWordInsights.etymology;
+      if (Array.isArray(etym.parts) && etym.parts.length > 0) {
+        const formula = document.createElement('div');
+        formula.className = 'lumina-etym-formula';
+        etym.parts.forEach((part, idx) => {
+          if (idx > 0) {
+            const plus = document.createElement('span');
+            plus.className = 'lumina-etym-plus';
+            plus.textContent = '+';
+            formula.appendChild(plus);
+          }
+          const span = document.createElement('span');
+          if (part.kind === 'root') span.className = 'lumina-etym-part-root';
+          span.textContent = part.text;
+          formula.appendChild(span);
+          if (part.gloss) {
+            const g = document.createElement('span');
+            g.className = 'lumina-etym-gloss';
+            g.textContent = `(${part.gloss})`;
+            formula.appendChild(g);
+          }
+        });
+        body.appendChild(formula);
+      }
+      if (etym.mnemonic) {
+        const mn = document.createElement('div');
+        mn.className = 'lumina-etym-mnemonic';
+        mn.textContent = etym.mnemonic;
+        body.appendChild(mn);
+      }
+      if (Array.isArray(etym.cognates) && etym.cognates.length > 0) {
+        const cogRow = document.createElement('div');
+        cogRow.className = 'lumina-cognate-row';
+        const lbl = document.createElement('span');
+        lbl.textContent = '同根';
+        cogRow.appendChild(lbl);
+        etym.cognates.forEach((cog) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'lumina-cognate-btn';
+          btn.title = `点击跳转到同根词 ${cog.word}`;
+          btn.appendChild(document.createTextNode(cog.word));
+          if (cog.gloss) {
+            const g = document.createElement('span');
+            g.className = 'lumina-cognate-gloss';
+            g.textContent = cog.gloss;
+            btn.appendChild(g);
+          }
+          btn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            jumpToCognateWord(cog.word);
+          });
+          cogRow.appendChild(btn);
+        });
+        body.appendChild(cogRow);
+      }
+    } else {
+      const empty = document.createElement('div');
+      empty.className = 'lumina-etym-mnemonic';
+      empty.textContent = '暂未获取到词根拆解，请稍后重试。';
+      body.appendChild(empty);
+    }
+
+    etymBoxEl.appendChild(body);
+  }
+
+  function fetchWordInsightsForCard(word, forceEtymology = false) {
+    const clean = extractLookupEnglishWord(word);
+    if (!clean) {
+      currentWordInsights = { word: '', phoneticUs: '', phoneticUk: '', etymology: null, loadingEtymology: false };
+      renderPhoneticStrip();
+      renderWordEtymologySection();
+      return;
+    }
+    const wantEtymology = forceEtymology || etymologyExpanded;
+    // Skip redundant requests if we already have this word's insights (e.g. on provider switch)
+    if (
+      currentWordInsights.word.toLowerCase() === clean.toLowerCase() &&
+      (!wantEtymology || currentWordInsights.etymology)
+    ) {
+      renderPhoneticStrip();
+      renderWordEtymologySection();
+      return;
+    }
+
+    const reqId = ++wordInsightsSeq;
+    const isSameWord = currentWordInsights.word.toLowerCase() === clean.toLowerCase();
+    currentWordInsights = {
+      word: clean,
+      phoneticUs: isSameWord ? currentWordInsights.phoneticUs : '',
+      phoneticUk: isSameWord ? currentWordInsights.phoneticUk : '',
+      etymology: isSameWord ? currentWordInsights.etymology : null,
+      loadingEtymology: wantEtymology && !(isSameWord && currentWordInsights.etymology)
+    };
+    renderPhoneticStrip();
+    renderWordEtymologySection();
+
+    safeSendMessage(
+      {
+        type: 'LUMINA_WORD_INSIGHTS',
+        payload: {
+          word: clean,
+          includeEtymology: wantEtymology,
+          provider: currentState.provider || settings.provider
+        }
+      },
+      (res) => {
+        if (reqId !== wordInsightsSeq) return;
+        currentWordInsights.loadingEtymology = false;
+        if (res?.ok && res.data) {
+          currentWordInsights.phoneticUs = res.data.phoneticUs || currentWordInsights.phoneticUs;
+          currentWordInsights.phoneticUk = res.data.phoneticUk || currentWordInsights.phoneticUk;
+          if (res.data.etymology) {
+            currentWordInsights.etymology = res.data.etymology;
+          }
+        }
+        renderPhoneticStrip();
+        renderWordEtymologySection();
+      }
+    );
+  }
+
+  function runTranslation(text, providerOverride, targetLangOverride, options = {}) {
     const reqSeq = ++translateRequestSeq;
+    if (!options.keepTrail && !providerOverride && !targetLangOverride) {
+      wordTrail = [];
+      updateBackTrailButton();
+    }
     currentState.sourceText = text;
     currentState.translatedText = '';
     if (providerOverride) {
@@ -1542,6 +2112,16 @@
     updateTtsHint('');
     showLoadingSkeleton();
     stopAudio();
+
+    const lookupWord = extractLookupEnglishWord(text);
+    if (lookupWord) {
+      fetchWordInsightsForCard(lookupWord, false);
+    } else {
+      wordInsightsSeq += 1;
+      currentWordInsights = { word: '', phoneticUs: '', phoneticUk: '', etymology: null, loadingEtymology: false };
+      renderPhoneticStrip();
+      renderWordEtymologySection();
+    }
 
     const payload = {
       text,
@@ -1607,6 +2187,8 @@
     cardEl.style.left = `${left}px`;
     cardEl.style.top = `${top}px`;
     cardEl.classList.add('visible');
+    wordTrail = [];
+    updateBackTrailButton();
     runTranslation(text);
   }
 
@@ -1614,6 +2196,8 @@
     closeMoreMenu();
     if (isPinned && !force) return;
     if (cardEl) cardEl.classList.remove('visible');
+    wordTrail = [];
+    updateBackTrailButton();
     stopAudio();
   }
 
@@ -1667,6 +2251,17 @@
       }
       hideTrigger();
       hideCard(true);
+      return;
+    }
+    if (
+      cardEl &&
+      cardEl.classList.contains('visible') &&
+      wordTrail.length > 0 &&
+      e.altKey &&
+      e.key === 'ArrowLeft'
+    ) {
+      e.preventDefault();
+      stepBackWordTrail();
       return;
     }
     if (
@@ -1772,7 +2367,7 @@
     const launchBtn = document.createElement('button');
     launchBtn.className = 'launch';
     launchBtn.type = 'button';
-    launchBtn.textContent = '✦ 用 Lumina 双语对照阅读';
+    launchBtn.textContent = '用 Lumina 双语对照阅读';
     launchBtn.addEventListener('click', () => {
       safeSendMessage({
         type: 'LUMINA_OPEN_READER',

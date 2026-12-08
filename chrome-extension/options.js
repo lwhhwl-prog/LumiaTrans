@@ -56,6 +56,20 @@ function bindPresetAndManual(selectId, inputId) {
   });
 }
 
+function updateTtsVoiceBindingHint() {
+  const bindingEl = $('ttsVoiceBindingHint');
+  if (!bindingEl) return;
+  const persona = $('voicePersona')?.value || 'Kore';
+  const accent = $('englishAccent')?.value === 'en-GB' ? 'en-GB' : 'en-US';
+  const isGeminiTts = $('ttsEngine')?.value === 'gemini-tts';
+  if (isGeminiTts) {
+    const model = $('geminiTtsModel')?.value.trim() || 'gemini-3.8-flash-lite-tts';
+    bindingEl.textContent = `当前声线：${model} · ${persona}（默认英语口音：${accent === 'en-GB' ? '英音 en-GB' : '美音 en-US'}）`;
+  } else {
+    bindingEl.textContent = `三语同声线绑定：cmn-CN-Chirp3-HD-${persona} · en-US-Chirp3-HD-${persona}${accent === 'en-US' ? '（默认）' : ''} · en-GB-Chirp3-HD-${persona}${accent === 'en-GB' ? '（默认）' : ''}`;
+  }
+}
+
 function updateTtsEngineUI() {
   const isGeminiTts = $('ttsEngine').value === 'gemini-tts';
   $('gcpTtsFields').style.display = isGeminiTts ? 'none' : 'flex';
@@ -63,10 +77,85 @@ function updateTtsEngineUI() {
   const hint = $('ttsEngineHint');
   if (hint) {
     hint.textContent = isGeminiTts
-      ? 'Gemini-TTS 原生端到端双语合成：单次请求直出纯中、纯英及中英混读音频；留空专用密钥时自动复用上方 Gemini API Key，自动兼容 Gemini 3.8 WAV 与 Gemini 2.5 PCM 音频流。'
-      : '低延迟混读策略：纯中/纯英及句内单个英文词（如 API / Chrome / DeepSeek）走单次极速 MP3 通道；包含连续英文短语的中英混排文本自动并行合成同声线 Chirp 3: HD 音频并在本地毫秒级无缝拼接，零切换割裂感。';
+      ? 'Gemini-TTS 原生端到端多语合成：单次请求直出中文、美音、英音及中英混读音频；留空专用密钥时自动复用上方 Gemini API Key，自动兼容 Gemini 3.8 WAV 与 Gemini 2.5 PCM 音频流。'
+      : '三语同声线混读：同一音色无缝覆盖中文（cmn-CN）、美音（en-US）与英音（en-GB）；划词点击音标可直切美音/英音，中英混排自动并发合成同声线 Chirp 3: HD 音频并在本地自然拼接。';
   }
+  updateTtsVoiceBindingHint();
 }
+
+function setVoicePersonaValue(persona) {
+  const validPersonas = new Set(['Kore', 'Aoede', 'Leda', 'Zephyr', 'Charon', 'Fenrir', 'Puck', 'Orus']);
+  const val = validPersonas.has(persona) ? persona : 'Kore';
+  const hiddenInput = $('voicePersona');
+  if (hiddenInput) hiddenInput.value = val;
+
+  const displayEl = $('voicePersonaDisplay');
+  const menuEl = $('voicePersonaMenu');
+  if (menuEl) {
+    menuEl.querySelectorAll('.voice-option').forEach((btn) => {
+      const isMatch = btn.getAttribute('data-voice') === val;
+      btn.classList.toggle('active', isMatch);
+      btn.setAttribute('aria-selected', isMatch ? 'true' : 'false');
+      if (isMatch && displayEl) {
+        const lbl = btn.getAttribute('data-label') || val;
+        const note = btn.getAttribute('data-note') || '';
+        displayEl.textContent = note ? `${lbl} — ${note}` : lbl;
+      }
+    });
+  }
+  updateTtsVoiceBindingHint();
+}
+
+(function initVoicePersonaMenu() {
+  const wrap = $('voicePersonaSelect');
+  const trigger = $('voicePersonaTrigger');
+  const menu = $('voicePersonaMenu');
+  if (!wrap || !trigger || !menu) return;
+
+  const setOpen = (open) => {
+    if (open) {
+      const rect = trigger.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const spaceAbove = rect.top;
+      wrap.classList.toggle('flip-up', spaceBelow < 260 && spaceAbove > spaceBelow);
+    } else {
+      wrap.classList.remove('flip-up');
+    }
+    wrap.classList.toggle('open', open);
+    trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      const activeOpt = menu.querySelector('.voice-option.active');
+      if (activeOpt) {
+        activeOpt.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  };
+
+  trigger.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setOpen(!wrap.classList.contains('open'));
+  });
+
+  menu.querySelectorAll('.voice-option').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setVoicePersonaValue(btn.getAttribute('data-voice') || 'Kore');
+      setOpen(false);
+    });
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!wrap.contains(e.target)) setOpen(false);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && wrap.classList.contains('open')) {
+      setOpen(false);
+      trigger.focus();
+    }
+  });
+
+  setVoicePersonaValue($('voicePersona')?.value || 'Kore');
+})();
 
 function updateTtsAuthUI() {
   const mode = $('ttsAuthMode').value;
@@ -143,6 +232,7 @@ function hydrateForm(s) {
 
   $('ttsEngine').value = s.tts.engine === 'gemini-tts' ? 'gemini-tts' : 'google-cloud-tts';
   $('ttsAuthMode').value = s.tts.authMode || 'service_account';
+  $('englishAccent').value = s.tts.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
   $('googleTtsKey').value = s.apiKeys.googleTts || '';
   $('googleTtsSaJson').value = s.apiKeys.googleTtsServiceAccount || '';
   $('geminiTtsModel').value = s.tts.geminiTtsModel || 'gemini-3.8-flash-lite-tts';
@@ -150,7 +240,6 @@ function hydrateForm(s) {
   $('geminiTtsKey').value = s.apiKeys.geminiTts || '';
   $('ttsStylePrompt').value = s.tts.ttsStylePrompt || '';
   syncPresetDropdown('geminiTtsModelPreset', 'geminiTtsModel');
-  updateTtsEngineUI();
   updateTtsAuthUI();
   updateSaHint(s.apiKeys.googleTtsServiceAccount || '');
 
@@ -159,7 +248,8 @@ function hydrateForm(s) {
   const matchedPersona = validPersonas.has(rawVoice)
     ? rawVoice
     : (/Chirp3-HD-([A-Za-z]+)$/.exec(rawVoice)?.[1] || 'Kore');
-  $('voicePersona').value = validPersonas.has(matchedPersona) ? matchedPersona : 'Kore';
+  setVoicePersonaValue(matchedPersona);
+  updateTtsEngineUI();
   rateInput.value = String(s.tts.speakingRate || 1.0);
   rateVal.textContent = Number(rateInput.value).toFixed(2);
 }
@@ -178,13 +268,17 @@ function collectForm() {
       deepseek: $('deepseekEndpoint').value.trim() || 'https://api.deepseek.com',
       qwen: $('qwenEndpoint').value.trim() || 'https://maas.qianwenaiapi.com/compatible-mode/v1',
       youdao: $('youdaoEndpoint').value.trim() || 'https://openapi.youdao.com/api',
+      bing: 'https://www.bing.com/ttranslatev3',
+      google: 'https://translate.googleapis.com/translate_a/single',
       geminiTts: $('geminiTtsEndpoint').value.trim() || 'https://generativelanguage.googleapis.com/v1beta'
     },
     models: {
       gemini: $('geminiModel').value.trim() || 'gemini-3.1-flash-lite',
       deepseek: $('deepseekModel').value.trim() || 'deepseek-flash',
       qwen: $('qwenModel').value.trim() || 'qwen3.8-flash',
-      youdao: $('youdaoModel').value.trim() || 'general'
+      youdao: $('youdaoModel').value.trim() || 'general',
+      bing: 'edge-free',
+      google: 'gtx-free'
     },
     apiKeys: {
       gemini: $('geminiKey').value.trim(),
@@ -203,6 +297,7 @@ function collectForm() {
       geminiTtsModel: $('geminiTtsModel').value.trim() || 'gemini-3.8-flash-lite-tts',
       ttsStylePrompt: $('ttsStylePrompt').value.trim(),
       voicePersona: $('voicePersona').value || 'Kore',
+      englishAccent: $('englishAccent').value === 'en-GB' ? 'en-GB' : 'en-US',
       speakingRate: Number(rateInput.value),
       pitch: 0
     }
@@ -337,6 +432,9 @@ $('testGoogleBtn')?.addEventListener('click', () =>
 
 $('ttsEngine').addEventListener('change', updateTtsEngineUI);
 $('ttsAuthMode').addEventListener('change', updateTtsAuthUI);
+$('englishAccent').addEventListener('change', updateTtsVoiceBindingHint);
+$('geminiTtsModel').addEventListener('input', updateTtsVoiceBindingHint);
+$('geminiTtsModelPreset').addEventListener('change', updateTtsVoiceBindingHint);
 $('googleTtsSaJson').addEventListener('input', (e) => updateSaHint(e.target.value));
 $('saFileInput').addEventListener('change', (e) => {
   const file = e.target.files?.[0];
@@ -490,9 +588,30 @@ function stopTtsPlayback() {
     }
   }
   activeTtsLang = null;
-  $('testTtsEnBtn').textContent = '测试英文朗读';
-  $('testTtsZhBtn').textContent = '测试中文朗读';
-  $('testTtsMixBtn').textContent = '测试中英混读';
+  if ($('testTtsEnUsBtn')) $('testTtsEnUsBtn').textContent = '测试美音';
+  if ($('testTtsEnGbBtn')) $('testTtsEnGbBtn').textContent = '测试英音';
+  if ($('testTtsZhBtn')) $('testTtsZhBtn').textContent = '测试中文';
+  if ($('testTtsMixBtn')) $('testTtsMixBtn').textContent = '测试混读';
+}
+
+function pickSystemVoice(voices, targetLang) {
+  const lower = String(targetLang || 'en-US').toLowerCase();
+  const isZh = lower.startsWith('zh');
+  const isGb = lower === 'en-gb';
+  const qualityRe = /natural|enhanced|google|daniel|serena|martha|samantha|alex|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i;
+  if (!isZh) {
+    const exactCode = isGb ? 'en-gb' : 'en-us';
+    return (
+      voices.find((v) => v.lang.toLowerCase().replace('_', '-').startsWith(exactCode) && qualityRe.test(v.name)) ||
+      voices.find((v) => v.lang.toLowerCase().replace('_', '-').startsWith(exactCode)) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith('en') && qualityRe.test(v.name)) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith('en'))
+    );
+  }
+  return (
+    voices.find((v) => v.lang.toLowerCase().startsWith('zh') && qualityRe.test(v.name)) ||
+    voices.find((v) => v.lang.toLowerCase().startsWith('zh'))
+  );
 }
 
 function runTtsTest(langKey) {
@@ -505,17 +624,22 @@ function runTtsTest(langKey) {
 
   stopTtsPlayback();
   const next = collectForm();
-  const isEn = langKey === 'en';
+  const isEnUs = langKey === 'en-us';
+  const isEnGb = langKey === 'en-gb';
   const isMix = langKey === 'mix';
   const voicePersona = next.tts.voicePersona || 'Kore';
-  const lang = isEn ? 'en-US' : 'zh-CN';
-  const labelText = isMix ? '中英混读' : isEn ? '英文' : '中文';
-  const btnId = isMix ? 'testTtsMixBtn' : isEn ? 'testTtsEnBtn' : 'testTtsZhBtn';
+  const defaultEnglishAccent = next.tts.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+  const lang = isEnGb ? 'en-GB' : isEnUs ? 'en-US' : 'zh-CN';
+  const englishAccent = isEnGb ? 'en-GB' : isEnUs ? 'en-US' : defaultEnglishAccent;
+  const labelText = isMix ? '混读' : isEnGb ? '英音' : isEnUs ? '美音' : '中文';
+  const btnId = isMix ? 'testTtsMixBtn' : isEnGb ? 'testTtsEnGbBtn' : isEnUs ? 'testTtsEnUsBtn' : 'testTtsZhBtn';
   const sampleText = isMix
-    ? '采用 Apple Liquid Glass 设计语言，让 clarity and tactile precision 融入每一次划词阅读。'
-    : isEn
-      ? 'Precision and restraint turn software into an effortless instrument.'
-      : '极简与克制，让阅读与翻译在指尖自然流淌。';
+    ? '好的工具应当安静克制，让 clarity and focus 融入每一次划词阅读。'
+    : isEnGb
+      ? 'Precision and restraint turn software into an effortless, rather remarkable instrument.'
+      : isEnUs
+        ? 'Precision and restraint turn software into an effortless instrument.'
+        : '极简与克制，让阅读与翻译在指尖自然流淌。';
 
   const isGeminiTts = next.tts.engine === 'gemini-tts';
   const geminiTtsModel = next.tts.geminiTtsModel || 'gemini-3.8-flash-lite-tts';
@@ -530,10 +654,10 @@ function runTtsTest(langKey) {
     $(btnId).textContent = `停止${labelText}`;
     ttsTestStatusEl.className = 'test-msg';
     ttsTestStatusEl.textContent = isGeminiTts
-      ? `正在请求 Gemini-TTS（${geminiTtsModel} · ${voicePersona}）…`
+      ? `正在请求 Gemini-TTS（${geminiTtsModel} · ${voicePersona} · ${labelText}）…`
       : isMix
-        ? `正在并行合成 Chirp 3: HD · ${voicePersona} 中英混读…`
-        : `正在请求 Google Cloud TTS（Chirp 3: HD · ${voicePersona}）…`;
+        ? `正在并行合成 Chirp 3: HD · ${voicePersona}（中文 + ${englishAccent === 'en-GB' ? '英音' : '美音'}混读）…`
+        : `正在请求 Google Cloud TTS（Chirp 3: HD · ${voicePersona} · ${labelText}）…`;
 
     const startedAt = Date.now();
     chrome.runtime.sendMessage(
@@ -542,6 +666,7 @@ function runTtsTest(langKey) {
         payload: {
           text: sampleText,
           lang,
+          englishAccent,
           voicePersona,
           ttsEngine: next.tts.engine,
           geminiTtsModel,
@@ -565,12 +690,6 @@ function runTtsTest(langKey) {
           }
           window.speechSynthesis.cancel();
           const voices = window.speechSynthesis.getVoices();
-          const pickVoice = (prefix) =>
-            voices.find(
-              (v) =>
-                v.lang.toLowerCase().startsWith(prefix) &&
-                /natural|enhanced|google|samantha|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i.test(v.name)
-            ) || voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
           const queue =
             Array.isArray(res.data?.segments) && res.data.segments.length > 0
               ? res.data.segments
@@ -581,10 +700,12 @@ function runTtsTest(langKey) {
           testUtterances = [];
           queue.forEach((seg, idx) => {
             const utter = new SpeechSynthesisUtterance(seg.text);
-            const targetLang = seg.lang && seg.lang.startsWith('zh') ? 'zh-CN' : 'en-US';
+            const targetLang = seg.lang && seg.lang.startsWith('zh')
+              ? 'zh-CN'
+              : (seg.lang === 'en-GB' || (!seg.lang && englishAccent === 'en-GB') ? 'en-GB' : englishAccent);
             utter.lang = targetLang;
             utter.rate = rate;
-            const preferred = pickVoice(targetLang.startsWith('zh') ? 'zh' : 'en');
+            const preferred = pickSystemVoice(voices, targetLang);
             if (preferred) utter.voice = preferred;
             utter.onend = () => {
               testUtterances = testUtterances.filter((u) => u !== utter);
@@ -637,6 +758,7 @@ function runTtsTest(langKey) {
   });
 }
 
-$('testTtsEnBtn').addEventListener('click', () => runTtsTest('en'));
+$('testTtsEnUsBtn').addEventListener('click', () => runTtsTest('en-us'));
+$('testTtsEnGbBtn').addEventListener('click', () => runTtsTest('en-gb'));
 $('testTtsZhBtn').addEventListener('click', () => runTtsTest('zh'));
 $('testTtsMixBtn').addEventListener('click', () => runTtsTest('mix'));

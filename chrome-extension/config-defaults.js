@@ -41,6 +41,7 @@ const LUMINA_DEFAULTS = {
     geminiTtsModel: 'gemini-3.8-flash-lite-tts',
     ttsStylePrompt: '',
     voicePersona: 'Kore',
+    englishAccent: 'en-US', // 'en-US' | 'en-GB'
     speakingRate: 1.0,
     pitch: 0.0
   }
@@ -48,29 +49,29 @@ const LUMINA_DEFAULTS = {
 
 const LUMINA_PROVIDER_MODELS = {
   deepseek: [
-    { id: 'deepseek-flash', label: 'DeepSeek-V4.1-Flash (deepseek-flash · 默认首选)' },
-    { id: 'deepseek-v4-pro', label: 'DeepSeek-V4-Pro (deepseek-v4-pro · 旗舰精翻)' },
+    { id: 'deepseek-flash', label: 'DeepSeek-V4.1-Flash (deepseek-flash · 默认)' },
+    { id: 'deepseek-v4-pro', label: 'DeepSeek-V4-Pro (deepseek-v4-pro · 深度精翻)' },
     { id: 'deepseek-chat', label: 'DeepSeek Chat（兼容旧别名）' },
     { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner（兼容旧别名）' }
   ],
   gemini: [
-    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite（极速轻量默认）' },
-    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Flash（新一代速度与质量均衡）' },
+    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite（轻量默认）' },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Flash（速度与质量均衡）' },
     { id: 'gemini-4-neon', label: 'Gemini 4 Pro（复杂长难句与专业精翻）' },
     { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon（深度学术与技术推理）' },
-    { id: 'gemini-4-argon', label: 'Gemini 4 Argon（新一代多语种旗舰）' }
+    { id: 'gemini-4-argon', label: 'Gemini 4 Argon（多语种高质量主力）' }
   ],
   qwen: [
     { id: 'qwen3.8-flash', label: 'Qwen3.8-Flash（推荐主力 · ¥0.8/¥2.7/M）' },
-    { id: 'qwen4-max', label: 'Qwen4-Max（最新旗舰 · ¥10/¥30/M）' },
+    { id: 'qwen4-max', label: 'Qwen4-Max（高阶主力 · ¥10/¥30/M）' },
     { id: 'qwen3.8-max', label: 'Qwen3.8-Max（深度精翻 · ¥12/¥36/M）' },
     { id: 'qwen3.7-plus', label: 'Qwen3.7-Plus（均衡主力 · ¥2/¥8/M）' },
-    { id: 'qwen3.7-flash', label: 'Qwen3.7-Flash（超值极速 · ¥0.2/¥0.8/M）' },
-    { id: 'qwen-mt-flash', label: 'Qwen-MT-Flash（专用翻译·极速）' },
-    { id: 'qwen-mt-plus', label: 'Qwen-MT-Plus（专用翻译·旗舰）' },
-    { id: 'qwen-mt-lite', label: 'Qwen-MT-Lite（专用翻译·轻量）' },
+    { id: 'qwen3.7-flash', label: 'Qwen3.7-Flash（高性价比 · ¥0.2/¥0.8/M）' },
+    { id: 'qwen-mt-flash', label: 'Qwen-MT-Flash（专用翻译·轻量）' },
+    { id: 'qwen-mt-plus', label: 'Qwen-MT-Plus（专用翻译·精翻）' },
+    { id: 'qwen-mt-lite', label: 'Qwen-MT-Lite（专用翻译·经济）' },
     { id: 'qwen-plus', label: 'Qwen-Plus（经典主力）' },
-    { id: 'qwen-flash', label: 'Qwen-Flash（经典极速）' },
+    { id: 'qwen-flash', label: 'Qwen-Flash（经典轻量）' },
     { id: 'qwen-max', label: 'Qwen-Max（经典纯非思考）' },
     { id: 'qwen-long', label: 'Qwen-Long（超长文档）' }
   ],
@@ -81,9 +82,9 @@ const LUMINA_PROVIDER_MODELS = {
     { id: 'finance', label: '金融财经 (finance)' }
   ],
   geminiTts: [
-    { id: 'gemini-3.8-flash-lite-tts', label: 'Gemini 3.8 Flash-Lite TTS（最新默认 · 极速原生双语）' },
-    { id: 'gemini-3.8-flash-tts', label: 'Gemini 3.8 Flash TTS（最新旗舰 · 录音室级表现力）' },
-    { id: 'gemini-2.5-flash-preview-tts', label: 'Gemini 2.5 Flash Preview TTS（经典高速）' },
+    { id: 'gemini-3.8-flash-lite-tts', label: 'Gemini 3.8 Flash-Lite TTS（默认 · 低延迟原生双语）' },
+    { id: 'gemini-3.8-flash-tts', label: 'Gemini 3.8 Flash TTS（自然表现力）' },
+    { id: 'gemini-2.5-flash-preview-tts', label: 'Gemini 2.5 Flash Preview TTS（经典轻量）' },
     { id: 'gemini-2.5-pro-preview-tts', label: 'Gemini 2.5 Pro Preview TTS（经典精读）' }
   ]
 };

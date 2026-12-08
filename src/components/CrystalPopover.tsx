@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Volume2, Square, Copy, Check, Pin, X, AlertCircle, ArrowLeftRight, Settings, BookOpen, ChevronDown } from 'lucide-react';
+import { Volume2, Square, Copy, Check, Pin, X, AlertCircle, ArrowLeft, ArrowLeftRight, Settings, BookOpen, ChevronDown } from 'lucide-react';
 import {
   ALL_QUICK_PROVIDERS,
   OVERFLOW_QUICK_PROVIDERS,
   PINNED_QUICK_PROVIDERS,
   PROVIDER_META,
   type ProviderId,
+  type WordInsightsResult,
 } from '../types';
+import { PhoneticAccentStrip, WordEtymologyBlock } from './WordEtymologyBlock';
 
 export interface PopoverAnchor {
   x: number;
@@ -31,13 +33,23 @@ interface CrystalPopoverProps {
   pinned: boolean;
   speakingRole: 'source' | 'target' | null;
   loadingAudioRole: 'source' | 'target' | null;
+  activeAccent?: 'en-US' | 'en-GB' | null;
+  loadingAccent?: 'en-US' | 'en-GB' | null;
   ttsEngineLabel: string;
+  wordInsights?: WordInsightsResult | null;
+  etymologyExpanded?: boolean;
+  etymologyLoading?: boolean;
+  wordTrail?: string[];
   onTogglePin: () => void;
   onClose: () => void;
   onSwitchProvider: (provider: ProviderId) => void;
   onSwapDirection: () => void;
   onOpenSettings: () => void;
   onSpeak: (role: 'source' | 'target') => void;
+  onSpeakAccent?: (word: string, accent: 'en-US' | 'en-GB') => void;
+  onToggleEtymology?: () => void;
+  onSelectCognate?: (word: string) => void;
+  onBackWordTrail?: () => void;
 }
 
 const LANG_SHORT: Record<string, string> = {
@@ -138,14 +150,24 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
   pinned,
   speakingRole,
   loadingAudioRole,
+  activeAccent = null,
+  loadingAccent = null,
   ttsEngineLabel,
   fallbackNotice,
+  wordInsights = null,
+  etymologyExpanded = false,
+  etymologyLoading = false,
+  wordTrail = [],
   onTogglePin,
   onClose,
   onSwitchProvider,
   onSwapDirection,
   onOpenSettings,
   onSpeak,
+  onSpeakAccent,
+  onToggleEtymology,
+  onSelectCognate,
+  onBackWordTrail,
 }) => {
   const [copied, setCopied] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -180,10 +202,32 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
   }, [moreMenuOpen]);
 
-  // Keyboard 1-6 instant engine switching while popover is visible
+  // Keep popover cleanly inside viewport bottom when etymology expands
+  useEffect(() => {
+    if (!visible || !outerRef.current) return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = outerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const overflowBottom = rect.bottom - (window.innerHeight - 12);
+      if (overflowBottom > 0) {
+        const nextDy = Math.max(8 - anchor.y, offsetRef.current.dy - overflowBottom);
+        offsetRef.current = { dx: offsetRef.current.dx, dy: nextDy };
+        el.style.transform = `translate3d(${offsetRef.current.dx}px, ${nextDy}px, 0px)`;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [visible, etymologyExpanded, wordInsights?.etymology, anchor.y]);
+
+  // Keyboard 1-6 instant engine switching & Alt+Left cognate back trail while popover is visible
   useEffect(() => {
     if (!visible) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key === 'ArrowLeft' && wordTrail.length > 0 && onBackWordTrail) {
+        e.preventDefault();
+        onBackWordTrail();
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (
@@ -207,7 +251,7 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [visible, moreMenuOpen, onSwitchProvider]);
+  }, [visible, moreMenuOpen, onSwitchProvider, wordTrail.length, onBackWordTrail]);
 
   // Clean up any active drag/resize listener or copy timer on unmount
   useEffect(() => {
@@ -417,9 +461,21 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
               className="relative z-10 shrink-0 flex items-center justify-between px-4 py-2.5 rounded-t-[24px] border-b border-slate-900/[0.06] dark:border-white/[0.09] cursor-grab active:cursor-grabbing select-none"
             >
               <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 min-w-0">
-                <span className="font-display font-semibold text-slate-950 dark:text-white tracking-tight whitespace-nowrap shrink-0">
-                  Lumina
-                </span>
+                {wordTrail.length > 0 && onBackWordTrail ? (
+                  <button
+                    type="button"
+                    onClick={onBackWordTrail}
+                    title={`返回上一个词：${wordTrail[wordTrail.length - 1]}`}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 -ml-1 rounded-md text-slate-700 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:text-slate-200 dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3 h-3 shrink-0" />
+                    <span className="max-w-[92px] truncate font-medium">{wordTrail[wordTrail.length - 1]}</span>
+                  </button>
+                ) : (
+                  <span className="font-display font-semibold text-slate-950 dark:text-white tracking-tight whitespace-nowrap shrink-0">
+                    Lumina
+                  </span>
+                )}
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
@@ -506,19 +562,32 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                 size.height ? '' : 'max-h-[340px]'
               }`}
             >
-              {/* Source text row */}
-              <div className="flex items-start justify-between gap-2.5">
-                <p className="text-[13.5px] leading-relaxed text-slate-600 dark:text-slate-300 break-words flex-1">
-                  {sourceText}
-                </p>
-                <VoiceButton
-                  role="source"
-                  label="朗读原文"
-                  active={speakingRole === 'source'}
-                  loading={loadingAudioRole === 'source'}
-                  disabled={!sourceText}
-                  onClick={handleSpeakSource}
-                />
+              {/* Source text row + US-first dual phonetics for single English word */}
+              <div className="space-y-1">
+                <div className="flex items-start justify-between gap-2.5">
+                  <p className="text-[13.5px] leading-relaxed text-slate-600 dark:text-slate-300 break-words flex-1">
+                    {sourceText}
+                  </p>
+                  <VoiceButton
+                    role="source"
+                    label="朗读原文"
+                    active={speakingRole === 'source'}
+                    loading={loadingAudioRole === 'source'}
+                    disabled={!sourceText}
+                    onClick={handleSpeakSource}
+                  />
+                </div>
+                {wordInsights && (wordInsights.phoneticUs || wordInsights.phoneticUk) && onSpeakAccent && (
+                  <PhoneticAccentStrip
+                    word={wordInsights.word}
+                    phoneticUs={wordInsights.phoneticUs}
+                    phoneticUk={wordInsights.phoneticUk}
+                    activeAccent={activeAccent}
+                    loadingAccent={loadingAccent}
+                    onSpeakAccent={onSpeakAccent}
+                    compact
+                  />
+                )}
               </div>
 
               <div className="h-px bg-gradient-to-r from-transparent via-slate-900/[0.09] dark:via-white/[0.12] to-transparent" />
@@ -572,6 +641,20 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                   onClick={handleSpeakTarget}
                 />
               </div>
+
+              {/* Single-line collapsible etymology & cognate navigation (zero extra AI token when folded) */}
+              {wordInsights?.etymologyEligible && onToggleEtymology && onSelectCognate && (
+                <WordEtymologyBlock
+                  word={wordInsights.word}
+                  eligible={wordInsights.etymologyEligible}
+                  expanded={etymologyExpanded}
+                  loading={etymologyLoading}
+                  etymology={wordInsights.etymology}
+                  onToggleExpand={onToggleEtymology}
+                  onSelectCognate={onSelectCognate}
+                  variant="popover"
+                />
+              )}
             </div>
 
             {/* Footer: Plan A Quick Switcher (3 Pinned + Smart Overflow Menu) & Corner Notice/TTS */}

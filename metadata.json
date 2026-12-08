@@ -1,6 +1,6 @@
 {
   "name": "Lumina Translate",
-  "description": "Apple Liquid Glass Chrome selection translator supporting DeepSeek, Gemini, and Qwen with Google Cloud Text-to-Speech voice readout.",
+  "description": "Minimal Chrome selection and bilingual document translator with built-in free Bing and Google Translate, DeepSeek, Youdao, Gemini, Qwen, and bilingual voice readout.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

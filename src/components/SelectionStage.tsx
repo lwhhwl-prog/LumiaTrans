@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Sparkles, Sun, Moon, Volume2, Square, Download, ArrowLeftRight } from 'lucide-react';
+import { Languages, Play, Sun, Moon, Volume2, Square, Download, ArrowLeftRight } from 'lucide-react';
 import { READING_PASSAGES } from '../data/passages';
 import type { ExtensionConfig, TranslationResult } from '../types';
 import type { PopoverAnchor } from './CrystalPopover';
@@ -35,7 +35,7 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
 }) => {
   const [activePassageId, setActivePassageId] = useState<string>(READING_PASSAGES[0].id);
   const [customText, setCustomText] = useState<string>(
-    'Paste any English or Chinese paragraph here, then highlight any phrase to experience Apple Liquid Glass selection translation and neural speech playback.',
+    'Paste any English or Chinese paragraph here, then highlight any phrase to test inline selection translation and bilingual voice playback.',
   );
   const [microTrigger, setMicroTrigger] = useState<{ text: string; x: number; y: number } | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
@@ -82,7 +82,7 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
     stageCardRectRef.current = { left: rect.left, top: rect.top };
   }, []);
 
-  // Zero-re-render, zero-forced-reflow rAF pointer sheen update on Liquid Glass reading deck
+  // Zero-re-render, zero-forced-reflow rAF pointer sheen update on reading surface
   const handleCardPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     const card = stageCardRef.current;
     if (!card || sheenRafRef.current !== null) return;
@@ -151,13 +151,17 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
   }, [activePassage.demoPhrase, clampAnchor, customText, isCustomMode, onTriggerTranslate]);
 
   const activeModelDisplay =
-    config.provider === 'gemini'
-      ? config.geminiModel
-      : config.provider === 'deepseek'
-        ? config.deepseekModel
-        : config.provider === 'qwen'
-          ? config.qwenModel
-          : `有道翻译 (${config.youdaoDomain || 'general'})`;
+    config.provider === 'bing'
+      ? '必应翻译（免费）'
+      : config.provider === 'google'
+        ? 'Google 翻译（免费）'
+        : config.provider === 'gemini'
+          ? config.geminiModel
+          : config.provider === 'deepseek'
+            ? config.deepseekModel
+            : config.provider === 'qwen'
+              ? config.qwenModel
+              : `有道翻译 (${config.youdaoDomain || 'general'})`;
 
   return (
     <section id="playground" className="relative overflow-hidden pt-20 pb-20 lg:pt-24 lg:pb-24">
@@ -185,14 +189,14 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
             className="font-display text-[clamp(2.15rem,4vw,3.35rem)] font-semibold tracking-[-0.03em] leading-[1.12] text-slate-950 dark:text-white"
             style={{ textWrap: 'balance' }}
           >
-            划词即译，苹果液态水晶般通透的阅读体验
+            划词即译，安静清晰的阅读体验
           </h1>
           <p className="mt-4 text-[16px] leading-[1.68] text-slate-600 dark:text-slate-300">
-            自由配置 DeepSeek、Gemini、Qwen 大模型与有道翻译，结合 Google Cloud TTS（Chirp 3: HD）与 Gemini-TTS 系列语音模型一键朗读原文与译文。直接在下方文章中拖选任意词句，实时感受悬浮液态水晶卡片。
+            内置免配置必应与 Google 免费翻译，支持 DeepSeek、有道、Gemini、Qwen 引擎切换，结合云端与系统语音一键朗读原文和译文。在下方文章中拖选任意词句即可体验悬浮翻译卡片。
           </p>
         </div>
 
-        {/* Interactive Apple Liquid Glass Reading Surface */}
+        {/* Interactive Reading Surface */}
         <div
           ref={stageCardRef}
           onPointerEnter={handleCardPointerEnter}
@@ -259,11 +263,11 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
               <button
                 type="button"
                 onClick={onToggleDark}
-                aria-label={isDark ? '切换冰晶浅色模式' : '切换曜石深色模式'}
+                aria-label={isDark ? '切换浅色模式' : '切换深色模式'}
                 className="liquid-btn-glass inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 hover:text-slate-950 dark:hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {isDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-                <span>{isDark ? '冰晶浅色' : '曜石深色'}</span>
+                <span>{isDark ? '浅色' : '深色'}</span>
               </button>
 
               <button
@@ -271,7 +275,7 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
                 onClick={handleDemoHighlight}
                 className="liquid-btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Sparkles className="w-3.5 h-3.5" />
+                <Play className="w-3.5 h-3.5" />
                 <span>一键演示划词</span>
               </button>
             </div>
@@ -304,10 +308,10 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
                   <span aria-hidden="true">·</span>
                   <span>
                     {config.triggerMode === 'instant'
-                      ? '划词后立即弹出液态水晶卡片'
+                      ? '划词后立即弹出翻译卡片'
                       : config.triggerMode === 'alt'
                         ? '按住 Alt 键拖选文本触发翻译'
-                        : '拖选任意词句后点击浮现的水晶微标'}
+                        : '拖选任意词句后点击浮现的翻译图标'}
                   </span>
                 </div>
 
@@ -414,7 +418,7 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
         )}
       </div>
 
-      {/* Floating Apple Liquid Glass Micro-Trigger on text selection */}
+      {/* Floating Micro-Trigger on text selection */}
       <AnimatePresence>
         {microTrigger && (
           <motion.button
@@ -431,10 +435,10 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
             }}
             style={{ left: `${microTrigger.x}px`, top: `${microTrigger.y}px` }}
             aria-label="使用 Lumina 翻译选中文本"
-            title="点击展开 Lumina 液态水晶翻译"
+            title="点击展开 Lumina 翻译"
             className="crystal-trigger fixed z-40 w-9 h-9 rounded-[12px] inline-flex items-center justify-center text-slate-900 dark:text-white hover:text-[#0071e3] dark:hover:text-[#60aeff] cursor-pointer"
           >
-            <Sparkles className="w-4 h-4" strokeWidth={1.9} />
+            <Languages className="w-4 h-4" strokeWidth={1.9} />
           </motion.button>
         )}
       </AnimatePresence>

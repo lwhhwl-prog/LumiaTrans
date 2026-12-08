@@ -1,10 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 import { SelectionStage } from './components/SelectionStage';
-import { DocumentReader } from './components/DocumentReader';
 import { CrystalPopover, type PopoverAnchor } from './components/CrystalPopover';
-import { ConfigStudio } from './components/ConfigStudio';
-import { ExtensionInspector } from './components/ExtensionInspector';
+
+const DocumentReader = lazy(() =>
+  import('./components/DocumentReader').then((m) => ({ default: m.DocumentReader })),
+);
+const ConfigStudio = lazy(() =>
+  import('./components/ConfigStudio').then((m) => ({ default: m.ConfigStudio })),
+);
+const ExtensionInspector = lazy(() =>
+  import('./components/ExtensionInspector').then((m) => ({ default: m.ExtensionInspector })),
+);
 import {
   DEFAULT_ENDPOINTS,
   DEFAULT_GEMINI_TTS_ENDPOINT,
@@ -13,11 +20,19 @@ import {
   type ProviderId,
   type ServerCapabilities,
   type TranslationResult,
+  type WordInsightsResult,
 } from './types';
 import { segmentMixedBilingualText } from './lib/bilingualTts';
+import {
+  extractLookupEnglishWord,
+  loadEtymologyExpandedPref,
+  saveEtymologyExpandedPref,
+  subscribeEtymologyExpandedPref,
+} from './lib/wordLookup';
 
 const MAX_CLIENT_AUDIO_CACHE = 30;
 const MAX_CLIENT_TRANSLATE_CACHE = 120;
+const MAX_CLIENT_INSIGHTS_CACHE = 180;
 
 // Fast table-driven IEEE 802.3 CRC-32 for client-side ZIP download integrity verification
 const CRC32_TABLE = (() => {
@@ -119,6 +134,7 @@ const DEFAULT_CONFIG: ExtensionConfig = {
   geminiTtsEndpoint: DEFAULT_GEMINI_TTS_ENDPOINT,
   ttsStylePrompt: '',
   voicePersona: 'Kore',
+  englishAccent: 'en-US',
   speakingRate: 1.0,
   pitch: 0,
 };
@@ -139,6 +155,7 @@ function loadSavedConfig(): ExtensionConfig {
           ? parsed.provider
           : DEFAULT_CONFIG.provider,
       targetLang: parsed.targetLang === 'en-US' || parsed.targetLang === 'zh-CN' ? parsed.targetLang : DEFAULT_CONFIG.targetLang,
+      englishAccent: parsed.englishAccent === 'en-GB' ? 'en-GB' : 'en-US',
       ttsEngine:
         parsed.ttsEngine === 'gemini-tts' || parsed.ttsEngine === 'google-cloud-tts'
           ? parsed.ttsEngine
@@ -191,6 +208,16 @@ export default function App() {
   const translateSeqRef = useRef<number>(0);
   const clientTranslateCache = useRef<Map<string, ClientTranslateCacheEntry>>(new Map());
 
+  // Single-word dual phonetics + persisted zero-token collapsible etymology + cognate trail
+  const [wordInsights, setWordInsights] = useState<WordInsightsResult | null>(null);
+  const [etymologyExpanded, setEtymologyExpanded] = useState<boolean>(() => loadEtymologyExpandedPref());
+  const etymologyExpandedRef = useRef<boolean>(etymologyExpanded);
+  const [etymologyLoading, setEtymologyLoading] = useState(false);
+  const [wordTrail, setWordTrail] = useState<string[]>([]);
+  const insightsAbortRef = useRef<AbortController | null>(null);
+  const insightsSeqRef = useRef<number>(0);
+  const clientInsightsCache = useRef<Map<string, WordInsightsResult>>(new Map());
+
   // Audio playback + bounded true-LRU client-side audio cache (<5ms replay, zero leak)
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const utterancesRef = useRef<SpeechSynthesisUtterance[]>([]);
@@ -198,9 +225,22 @@ export default function App() {
   const [speakingRole, setSpeakingRole] = useState<'source' | 'target' | null>(null);
   const speakingRoleRef = useRef<'source' | 'target' | null>(null);
   const [loadingAudioRole, setLoadingAudioRole] = useState<'source' | 'target' | null>(null);
+  const [speakingAccent, setSpeakingAccent] = useState<'en-US' | 'en-GB' | null>(null);
+  const [loadingAccent, setLoadingAccent] = useState<'en-US' | 'en-GB' | null>(null);
   const [speakingHistoryKey, setSpeakingHistoryKey] = useState<string | null>(null);
-  const [auditioningLang, setAuditioningLang] = useState<'en' | 'zh' | 'mix' | null>(null);
+  const [auditioningLang, setAuditioningLang] = useState<'en-us' | 'en-gb' | 'zh' | 'mix' | null>(null);
   const [ttsEngineLabel, setTtsEngineLabel] = useState('Google Cloud TTS');
+
+  useEffect(() => {
+    etymologyExpandedRef.current = etymologyExpanded;
+  }, [etymologyExpanded]);
+
+  useEffect(() => {
+    return subscribeEtymologyExpandedPref((next) => {
+      etymologyExpandedRef.current = next;
+      setEtymologyExpanded(next);
+    });
+  }, []);
 
   useEffect(() => {
     popoverOpenRef.current = popoverOpen;
@@ -298,6 +338,8 @@ export default function App() {
     }
     setSpeakingRole(null);
     setLoadingAudioRole(null);
+    setSpeakingAccent(null);
+    setLoadingAccent(null);
     setSpeakingHistoryKey(null);
     setAuditioningLang(null);
   }, []);
@@ -305,6 +347,7 @@ export default function App() {
   useEffect(() => {
     return () => {
       translateAbortRef.current?.abort();
+      insightsAbortRef.current?.abort();
       if (downloadToastTimerRef.current !== null) window.clearTimeout(downloadToastTimerRef.current);
       stopAudio();
     };
@@ -355,6 +398,77 @@ export default function App() {
     [config.geminiEndpoint, config.deepseekEndpoint, config.qwenEndpoint, config.youdaoEndpoint],
   );
 
+  const fetchWordInsightsForPopover = useCallback(
+    async (rawText: string, includeEtymology: boolean, chosenProvider: ProviderId) => {
+      insightsAbortRef.current?.abort();
+      const seq = ++insightsSeqRef.current;
+      const lookupWord = extractLookupEnglishWord(rawText);
+      if (!lookupWord) {
+        setWordInsights(null);
+        setEtymologyLoading(false);
+        return;
+      }
+
+      const key = lookupWord.toLowerCase();
+      const cached = clientInsightsCache.current.get(key);
+      if (cached && (!includeEtymology || !cached.etymologyEligible || cached.etymology !== null)) {
+        clientInsightsCache.current.delete(key);
+        clientInsightsCache.current.set(key, cached);
+        setWordInsights(cached);
+        setEtymologyLoading(false);
+        return;
+      }
+
+      if (cached) {
+        // Keep phonetics visible immediately while lazily loading etymology on expand
+        setWordInsights(cached);
+      } else {
+        setWordInsights({
+          word: lookupWord,
+          phoneticUk: '',
+          phoneticUs: '',
+          etymology: null,
+          etymologyEligible: lookupWord.length >= 3 && !/^[A-Z]{2,6}$/.test(lookupWord),
+        });
+      }
+
+      setEtymologyLoading(includeEtymology);
+      const controller = new AbortController();
+      insightsAbortRef.current = controller;
+
+      try {
+        const res = await fetch('/api/word-insights', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            word: lookupWord,
+            includeEtymology,
+            provider: chosenProvider,
+            model: getModelForProvider(chosenProvider),
+            endpoint: getEndpointForProvider(chosenProvider),
+          }),
+        });
+        if (seq !== insightsSeqRef.current || !res.ok) return;
+        const data = (await res.json()) as WordInsightsResult;
+        if (seq !== insightsSeqRef.current) return;
+        clientInsightsCache.current.set(key, data);
+        if (clientInsightsCache.current.size > MAX_CLIENT_INSIGHTS_CACHE) {
+          const oldest = clientInsightsCache.current.keys().next().value;
+          if (oldest) clientInsightsCache.current.delete(oldest);
+        }
+        setWordInsights(data);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+      } finally {
+        if (seq === insightsSeqRef.current) {
+          setEtymologyLoading(false);
+        }
+      }
+    },
+    [getEndpointForProvider, getModelForProvider],
+  );
+
   const runTranslation = useCallback(
     async (text: string, providerOverride?: ProviderId, targetLangOverride?: string) => {
       const chosenProvider = providerOverride || config.provider;
@@ -372,6 +486,9 @@ export default function App() {
       setMissingEnvProvider(null);
       setFallbackNotice(null);
       stopAudio();
+
+      // Parallel single-word dual phonetics (+ etymology ONLY if user remembered expanded state; 0 AI tokens when folded)
+      void fetchWordInsightsForPopover(text, etymologyExpandedRef.current, chosenProvider);
 
       // O(1) true-LRU cache lookup for instant 0ms repeat translations & provider toggling
       const cacheKey = `${chosenProvider}|${model}|${endpoint}|${config.deepseekThinking}|${config.qwenThinking}|${desiredTarget}|${config.style}|${text}`;
@@ -476,6 +593,7 @@ export default function App() {
       config.style,
       config.deepseekThinking,
       config.qwenThinking,
+      fetchWordInsightsForPopover,
       getEndpointForProvider,
       getModelForProvider,
       stopAudio,
@@ -484,6 +602,7 @@ export default function App() {
 
   const handleTriggerTranslate = useCallback(
     (text: string, anchor: PopoverAnchor) => {
+      setWordTrail([]);
       setPopoverAnchor(anchor);
       setPopoverOpen(true);
       runTranslation(text);
@@ -495,11 +614,20 @@ export default function App() {
     async (
       text: string,
       lang: string,
-      opts: { role?: 'source' | 'target'; historyKey?: string; auditionLang?: 'en' | 'zh' | 'mix' },
+      opts: {
+        role?: 'source' | 'target';
+        accentRole?: 'en-US' | 'en-GB';
+        historyKey?: string;
+        auditionLang?: 'en-us' | 'en-gb' | 'zh' | 'mix';
+      },
     ) => {
       if (!text.trim()) return;
 
       if (opts.role && speakingRole === opts.role) {
+        stopAudio();
+        return;
+      }
+      if (opts.accentRole && speakingAccent === opts.accentRole) {
         stopAudio();
         return;
       }
@@ -513,9 +641,21 @@ export default function App() {
       }
 
       stopAudio();
-      const cacheKey = `${config.ttsEngine}|${config.ttsEngine === 'gemini-tts' ? config.geminiTtsModel : 'chirp3'}|${config.voicePersona}|${config.speakingRate}|${config.ttsStylePrompt.trim()}|${text}`;
+      const isExplicitAccent =
+        Boolean(opts.accentRole) ||
+        opts.auditionLang === 'en-us' ||
+        opts.auditionLang === 'en-gb' ||
+        Boolean(opts.historyKey?.startsWith('explain-accent-')) ||
+        lang === 'en-GB';
+      const resolvedAccent: 'en-US' | 'en-GB' =
+        isExplicitAccent && (lang === 'en-GB' || lang === 'en-US')
+          ? (lang as 'en-US' | 'en-GB')
+          : config.englishAccent;
+      const requestLang = isExplicitAccent ? resolvedAccent : lang.startsWith('zh') ? 'zh-CN' : '';
+      const cacheKey = `${config.ttsEngine}|${config.ttsEngine === 'gemini-tts' ? config.geminiTtsModel : 'chirp3'}|${config.voicePersona}|${resolvedAccent}|${config.speakingRate}|${config.ttsStylePrompt.trim()}|${text}`;
 
       if (opts.role) setLoadingAudioRole(opts.role);
+      if (opts.accentRole) setLoadingAccent(opts.accentRole);
       if (opts.historyKey) setSpeakingHistoryKey(opts.historyKey);
       if (opts.auditionLang) setAuditioningLang(opts.auditionLang);
 
@@ -526,32 +666,58 @@ export default function App() {
         }
         window.speechSynthesis.cancel();
         const voices = window.speechSynthesis.getVoices();
-        const pickBrowserVoice = (prefix: 'zh' | 'en') =>
-          voices.find(
-            (v) =>
-              v.lang.toLowerCase().startsWith(prefix) &&
-              /natural|enhanced|google|samantha|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i.test(v.name),
-          ) || voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+        const pickBrowserVoice = (targetLocale: string) => {
+          const lowerLocale = targetLocale.toLowerCase();
+          const prefix = lowerLocale.startsWith('zh') ? 'zh' : 'en';
+          const qualityRe = /natural|enhanced|google|samantha|daniel|serena|kate|alex|ting-ting|tingting|mei-jia|xiaoxiao|yunxi/i;
+          if (lowerLocale === 'en-gb' || lowerLocale === 'en-us') {
+            const exactQuality = voices.find((v) => v.lang.toLowerCase() === lowerLocale && qualityRe.test(v.name));
+            if (exactQuality) return exactQuality;
+            const exact = voices.find((v) => v.lang.toLowerCase() === lowerLocale);
+            if (exact) return exact;
+          }
+          return (
+            voices.find((v) => v.lang.toLowerCase().startsWith(prefix) && qualityRe.test(v.name)) ||
+            voices.find((v) => v.lang.toLowerCase().startsWith(prefix))
+          );
+        };
 
-        const segments = segmentMixedBilingualText(text, {
-          zhVoiceIsChirp3: false,
-          bilingualMix: true,
-        });
-        const queue = segments.length > 0 ? segments : [{ lang: lang.startsWith('zh') ? 'zh-CN' : 'en-US', text, pauseAfterMs: 0 }];
+        const segments = isExplicitAccent
+          ? [{ lang: resolvedAccent, text, pauseAfterMs: 0 }]
+          : segmentMixedBilingualText(text, {
+              zhVoiceIsChirp3: false,
+              bilingualMix: true,
+            }).map((seg) => ({
+              ...seg,
+              lang: seg.lang === 'zh-CN' ? 'zh-CN' : resolvedAccent,
+            }));
+        const queue =
+          segments.length > 0
+            ? segments
+            : [{ lang: lang.startsWith('zh') ? 'zh-CN' : resolvedAccent, text, pauseAfterMs: 0 }];
 
-        setTtsEngineLabel(queue.length > 1 ? `${label}·中英分语种` : label);
+        setTtsEngineLabel(
+          isExplicitAccent
+            ? `${label} (${resolvedAccent === 'en-GB' ? '英音' : '美音'})`
+            : queue.length > 1
+              ? `${label}·中/${resolvedAccent === 'en-GB' ? '英' : '美'}`
+              : label,
+        );
         if (opts.role) {
           setLoadingAudioRole(null);
           setSpeakingRole(opts.role);
+        }
+        if (opts.accentRole) {
+          setLoadingAccent(null);
+          setSpeakingAccent(opts.accentRole);
         }
 
         const retained: SpeechSynthesisUtterance[] = [];
         queue.forEach((seg, idx) => {
           const utterance = new SpeechSynthesisUtterance(seg.text);
-          const targetPrefix = seg.lang.startsWith('zh') ? 'zh' : 'en';
           utterance.lang = seg.lang;
           utterance.rate = Math.min(1.5, Math.max(0.7, config.speakingRate));
-          const preferredVoice = pickBrowserVoice(targetPrefix);
+          const preferredVoice = pickBrowserVoice(seg.lang);
           if (preferredVoice) utterance.voice = preferredVoice;
           if (idx === queue.length - 1) {
             utterance.onend = () => stopAudio();
@@ -576,7 +742,8 @@ export default function App() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               text,
-              lang,
+              lang: requestLang,
+              englishAccent: config.englishAccent,
               ttsEngine: config.ttsEngine,
               geminiTtsModel: config.geminiTtsModel,
               ttsStylePrompt: config.ttsStylePrompt,
@@ -592,15 +759,16 @@ export default function App() {
             }
             throw new Error(data.error || '语音合成失败');
           }
+          const accentTag = resolvedAccent === 'en-GB' ? ' (英音)' : ' (美音)';
           entry = {
             dataUrl: `data:${data.mimeType || 'audio/mp3'};base64,${data.audioContent}`,
             engine:
               data.engine === 'google-cloud-tts'
                 ? data.bilingualStitched
-                  ? `Google Cloud TTS · ${config.voicePersona} 并行拼接`
-                  : `Google Cloud TTS · ${config.voicePersona}`
+                  ? `Google Cloud TTS · ${config.voicePersona} (中/${resolvedAccent === 'en-GB' ? '英' : '美'})`
+                  : `Google Cloud TTS · ${config.voicePersona}${isExplicitAccent ? accentTag : ''}`
                 : data.engine === 'gemini-tts'
-                  ? `Gemini-TTS (${data.model || config.geminiTtsModel}) · ${config.voicePersona}`
+                  ? `Gemini-TTS (${data.model || config.geminiTtsModel}) · ${config.voicePersona}${isExplicitAccent ? accentTag : ''}`
                   : 'Gemini-TTS',
           };
           cache.set(cacheKey, entry);
@@ -618,6 +786,10 @@ export default function App() {
           setLoadingAudioRole(null);
           setSpeakingRole(opts.role);
         }
+        if (opts.accentRole) {
+          setLoadingAccent(null);
+          setSpeakingAccent(opts.accentRole);
+        }
 
         audio.onended = () => stopAudio();
         audio.onerror = () => stopAudio();
@@ -628,11 +800,13 @@ export default function App() {
     },
     [
       auditioningLang,
+      config.englishAccent,
       config.geminiTtsModel,
       config.speakingRate,
       config.ttsEngine,
       config.ttsStylePrompt,
       config.voicePersona,
+      speakingAccent,
       speakingHistoryKey,
       speakingRole,
       stopAudio,
@@ -671,6 +845,7 @@ export default function App() {
       geminiTtsEndpoint: config.geminiTtsEndpoint,
       ttsStylePrompt: config.ttsStylePrompt,
       voicePersona: config.voicePersona,
+      englishAccent: config.englishAccent,
       speakingRate: config.speakingRate,
     });
 
@@ -779,7 +954,7 @@ export default function App() {
   );
 
   const handleAuditionVoice = useCallback(
-    (langKey: 'en' | 'zh' | 'mix', text: string, lang: string) =>
+    (langKey: 'en-us' | 'en-gb' | 'zh' | 'mix', text: string, lang: string) =>
       playTtsAudio(text, lang, { auditionLang: langKey }),
     [playTtsAudio],
   );
@@ -814,6 +989,44 @@ export default function App() {
     setPopoverOpen(false);
     document.getElementById('studio')?.scrollIntoView({ behavior: 'smooth' });
   }, []);
+
+  const handleTogglePopoverEtymology = useCallback(() => {
+    const next = !etymologyExpandedRef.current;
+    etymologyExpandedRef.current = next;
+    setEtymologyExpanded(next);
+    saveEtymologyExpandedPref(next);
+    if (next && sourceText && (!wordInsights || wordInsights.etymology === null)) {
+      void fetchWordInsightsForPopover(sourceText, true, activePopoverProvider);
+    }
+  }, [activePopoverProvider, fetchWordInsightsForPopover, sourceText, wordInsights]);
+
+  const handleSelectPopoverCognate = useCallback(
+    (cognateWord: string) => {
+      if (!cognateWord) return;
+      if (sourceText.trim() && sourceText.trim().toLowerCase() !== cognateWord.toLowerCase()) {
+        setWordTrail((prev) => [...prev.slice(-9), sourceText.trim()]);
+      }
+      runTranslation(cognateWord, activePopoverProvider, 'zh-CN');
+    },
+    [activePopoverProvider, runTranslation, sourceText],
+  );
+
+  const handleBackWordTrail = useCallback(() => {
+    setWordTrail((prev) => {
+      if (prev.length === 0) return prev;
+      const targetWord = prev[prev.length - 1];
+      const next = prev.slice(0, -1);
+      window.setTimeout(() => runTranslation(targetWord, activePopoverProvider), 0);
+      return next;
+    });
+  }, [activePopoverProvider, runTranslation]);
+
+  const handleSpeakPopoverAccent = useCallback(
+    (word: string, accent: 'en-US' | 'en-GB') => {
+      playTtsAudio(word, accent, { accentRole: accent });
+    },
+    [playTtsAudio],
+  );
 
   const handleSpeakPopover = useCallback(
     (role: 'source' | 'target') => {
@@ -898,26 +1111,56 @@ export default function App() {
           onSpeakText={handleSpeakHistory}
         />
 
-        <DocumentReader
-          config={config}
-          onConfigChange={handleConfigChange}
-          onSpeakText={handleSpeakHistory}
-          speakingKey={speakingHistoryKey}
-        />
+        <Suspense
+          fallback={
+            <section id="reader" className="py-16 border-t border-slate-900/[0.06] dark:border-white/[0.08]">
+              <div className="mx-auto max-w-[1200px] px-6 lg:px-8">
+                <div className="crystal-panel rounded-[26px] h-[220px] crystal-shimmer" />
+              </div>
+            </section>
+          }
+        >
+          <DocumentReader
+            config={config}
+            onConfigChange={handleConfigChange}
+            onSpeakText={handleSpeakHistory}
+            speakingKey={speakingHistoryKey}
+          />
+        </Suspense>
 
-        <ConfigStudio
-          config={config}
-          capabilities={capabilities}
-          onChange={handleConfigChange}
-          onAuditionVoice={handleAuditionVoice}
-          auditioningLang={auditioningLang}
-          ttsEngineLabel={ttsEngineLabel}
-        />
+        <Suspense
+          fallback={
+            <section id="studio" className="py-20 border-t border-slate-900/[0.06] dark:border-white/[0.08]">
+              <div className="mx-auto max-w-[1160px] px-6 lg:px-8">
+                <div className="crystal-panel rounded-[28px] h-[300px] crystal-shimmer" />
+              </div>
+            </section>
+          }
+        >
+          <ConfigStudio
+            config={config}
+            capabilities={capabilities}
+            onChange={handleConfigChange}
+            onAuditionVoice={handleAuditionVoice}
+            auditioningLang={auditioningLang}
+            ttsEngineLabel={ttsEngineLabel}
+          />
+        </Suspense>
 
-        <ExtensionInspector
-          onDownloadExtension={handleDownloadExtension}
-          downloading={downloading}
-        />
+        <Suspense
+          fallback={
+            <section id="source" className="py-20 border-t border-slate-900/[0.06] dark:border-white/[0.08]">
+              <div className="mx-auto max-w-[1160px] px-6 lg:px-8">
+                <div className="crystal-panel rounded-[26px] h-[240px] crystal-shimmer" />
+              </div>
+            </section>
+          }
+        >
+          <ExtensionInspector
+            onDownloadExtension={handleDownloadExtension}
+            downloading={downloading}
+          />
+        </Suspense>
       </main>
 
       <footer className="border-t border-slate-900/[0.06] dark:border-white/[0.08] py-8">
@@ -927,7 +1170,7 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Floating Apple Liquid Glass Translation Popover */}
+      {/* Floating Translation Popover */}
       <CrystalPopover
         visible={popoverOpen}
         anchor={popoverAnchor}
@@ -945,13 +1188,23 @@ export default function App() {
         pinned={pinned}
         speakingRole={speakingRole}
         loadingAudioRole={loadingAudioRole}
+        activeAccent={speakingAccent}
+        loadingAccent={loadingAccent}
         ttsEngineLabel={ttsEngineLabel}
+        wordInsights={wordInsights}
+        etymologyExpanded={etymologyExpanded}
+        etymologyLoading={etymologyLoading}
+        wordTrail={wordTrail}
         onTogglePin={handleTogglePin}
         onClose={handleClosePopover}
         onSwitchProvider={handleSwitchPopoverProvider}
         onSwapDirection={handleSwapPopoverDirection}
         onOpenSettings={handleOpenSettings}
         onSpeak={handleSpeakPopover}
+        onSpeakAccent={handleSpeakPopoverAccent}
+        onToggleEtymology={handleTogglePopoverEtymology}
+        onSelectCognate={handleSelectPopoverCognate}
+        onBackWordTrail={handleBackWordTrail}
       />
 
       {/* Verified ZIP Download Status Toast */}

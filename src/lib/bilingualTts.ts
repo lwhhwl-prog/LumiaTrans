@@ -57,12 +57,16 @@ export function normalizeVoicePersona(raw: unknown, fallback = 'Kore'): string {
 export function resolveUnifiedVoicePair(rawPersona: unknown): {
   persona: string;
   enVoice: string;
+  enUsVoice: string;
+  enGbVoice: string;
   zhVoice: string;
 } {
   const persona = normalizeVoicePersona(rawPersona, 'Kore');
   return {
     persona,
     enVoice: `en-US-Chirp3-HD-${persona}`,
+    enUsVoice: `en-US-Chirp3-HD-${persona}`,
+    enGbVoice: `en-GB-Chirp3-HD-${persona}`,
     zhVoice: `cmn-CN-Chirp3-HD-${persona}`,
   };
 }
