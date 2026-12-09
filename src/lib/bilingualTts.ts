@@ -244,7 +244,9 @@ function parseWavPcm(wavBytes: Uint8Array): ParsedWavPcm {
         dataLength = Math.min(size, wavBytes.byteLength - dataOffset);
         break;
       }
-      offset += 8 + size + (size % 2);
+      const step = 8 + size + (size % 2);
+      if (step <= 8 && size > wavBytes.byteLength) break;
+      offset += step;
     }
   }
 

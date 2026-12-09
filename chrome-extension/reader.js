@@ -75,6 +75,7 @@ const openOptionsBtn = $('openOptionsBtn');
 const progressFill = $('progressFill');
 const statusBanner = $('statusBanner');
 const workspace = $('workspace');
+const crystalPanel = $('crystalPanel');
 const wsResizeLeft = $('wsResizeLeft');
 const wsResizeRight = $('wsResizeRight');
 const dropzone = $('dropzone');
@@ -274,7 +275,9 @@ async function speakText(text, lang) {
       if (reqId === audioReqSeq) stopAudio();
     };
     activeAudio.onerror = () => {
-      if (reqId === audioReqSeq) stopAudio();
+      if (reqId !== audioReqSeq) return;
+      stopAudio();
+      speakWithSystemTts(text.trim(), lang, null, audioReqSeq);
     };
     await activeAudio.play();
   } catch {
@@ -523,9 +526,10 @@ async function translateParagraph(para, runCacheKey) {
 
   inFlightPids.add(para.id);
   try {
-    for (let i = 0; i < missing.length; i += 12) {
+    const chunkSize = 12;
+    for (let i = 0; i < missing.length; i += chunkSize) {
       if (runCacheKey !== currentDocCacheKey) return;
-      const chunk = missing.slice(i, i + 12);
+      const chunk = missing.slice(i, i + chunkSize);
       const res = await sendRuntimeMessage({
         type: 'LUMINA_TRANSLATE_BATCH',
         payload: {
@@ -548,7 +552,9 @@ async function translateParagraph(para, runCacheKey) {
         translations[sid] = tText;
         updateTranslatedSentenceNode(sid, tText);
       }
-      scheduleSaveDocCache(runCacheKey);
+      if (!res.data?.fallbackNotice) {
+        scheduleSaveDocCache(runCacheKey);
+      }
       updateProgressUI();
     }
   } finally {
@@ -585,7 +591,9 @@ async function activateDocumentTranslation() {
   currentDocCacheKey = computeDocCacheKey();
   const runKey = currentDocCacheKey;
 
-  translations = await globalThis.LuminaDocParser.loadCachedDocTranslations(runKey);
+  const loaded = await globalThis.LuminaDocParser.loadCachedDocTranslations(runKey);
+  if (runKey !== currentDocCacheKey) return;
+  translations = loaded;
   renderDocumentDeck();
 
   // Immediately kick off top 3 paragraphs for instant first-screen experience
@@ -599,11 +607,12 @@ async function activateDocumentTranslation() {
 
 async function loadDocumentFromBuffer(buffer, fileName, mimeType) {
   showBanner('');
-  explainCard.classList.remove('visible');
+  explainCard.classList.remove('visible', 'is-open', 'is-loading');
   activeSids = [];
   spotlight = null;
   dropTitle.textContent = `正在解析 ${fileName}…`;
   dropSubtitle.textContent = '纯本地离线解析中，请稍候…';
+  if (crystalPanel) crystalPanel.classList.add('is-parsing');
   try {
     currentDoc = await globalThis.LuminaDocParser.parseBuffer(buffer, fileName, mimeType, (page, total) => {
       dropTitle.textContent = `正在解析 PDF 第 ${page} / ${total} 页…`;
@@ -618,6 +627,8 @@ async function loadDocumentFromBuffer(buffer, fileName, mimeType) {
     dropTitle.textContent = '将 PDF、Word (.docx) 或 TXT 文件拖拽到页面任意位置';
     dropSubtitle.textContent = '支持 .pdf · .docx · .txt · .md 纯本地解析。';
     showBanner(err?.message || '文档解析失败，请确认文件格式正确。');
+  } finally {
+    if (crystalPanel) crystalPanel.classList.remove('is-parsing');
   }
 }
 
@@ -770,7 +781,7 @@ function stepBackExplainTrail() {
   }
 }
 
-function renderExplainCardBody(data, paramsOrSide) {
+function renderExplainCardBody(data, paramsOrSide, animateEtymOpen = false) {
   const params = typeof paramsOrSide === 'string' ? { side: paramsOrSide } : (paramsOrSide || {});
   const side = params.side === 'source' ? 'source' : 'target';
   const lookupWord = getExplainLookupEnglishWord(data, params);
@@ -846,13 +857,25 @@ function renderExplainCardBody(data, paramsOrSide) {
     toggle.addEventListener('click', () => {
       const nextExpanded = !etymologyExpanded;
       persistEtymologyExpanded(nextExpanded);
-      if (nextExpanded && !data.etymology && !currentExplainState?.loadingEtymology) {
-        void lazyFetchExplainEtymology(lookupWord);
+      if (nextExpanded) {
+        if (!data.etymology && !currentExplainState?.loadingEtymology) {
+          void lazyFetchExplainEtymology(lookupWord);
+        } else {
+          renderExplainCardBody(data, params, true);
+        }
       } else {
-        renderExplainCardBody(data, params);
+        toggle.classList.remove('expanded');
+        toggle.setAttribute('aria-expanded', 'false');
+        leftSpan.textContent = previewFormula ? `词根词缀 · ${previewFormula}` : '词根词缀记忆法 · 点击展开';
+        collapse.classList.remove('is-open');
       }
     });
     etymBox.appendChild(toggle);
+
+    const collapse = document.createElement('div');
+    collapse.className = `etym-collapse${etymologyExpanded && !animateEtymOpen ? ' is-open' : ''}`;
+    const collapseInner = document.createElement('div');
+    collapseInner.className = 'etym-collapse-inner';
 
     if (etymologyExpanded) {
       const body = document.createElement('div');
@@ -925,9 +948,14 @@ function renderExplainCardBody(data, paramsOrSide) {
         empty.textContent = '暂未获取到词根拆解，请稍后重试。';
         body.appendChild(empty);
       }
-      etymBox.appendChild(body);
+      collapseInner.appendChild(body);
     }
+    collapse.appendChild(collapseInner);
+    etymBox.appendChild(collapse);
     explainBody.appendChild(etymBox);
+    if (etymologyExpanded && animateEtymOpen) {
+      requestAnimationFrame(() => collapse.classList.add('is-open'));
+    }
   }
 
   // 3. Contextual Meaning
@@ -1014,8 +1042,22 @@ async function openExplainPopover(params) {
     const y = Math.max(66, Math.min(window.innerHeight - Math.min(cardH, window.innerHeight - 80), (params.y || 140) + 12));
     explainCard.style.left = `${x}px`;
     explainCard.style.top = `${y}px`;
+    const ox = Math.max(20, Math.min(cardW - 20, Math.round((params.x || x + cardW / 2) - x)));
+    const oy = Math.max(12, Math.min(cardH - 12, Math.round((params.y || y) - y)));
+    explainCard.style.transformOrigin = `${ox}px ${oy}px`;
   }
-  explainCard.classList.add('visible');
+  const wasVisible = explainCard.classList.contains('visible');
+  explainCard.classList.add('is-open', 'is-loading');
+  if (!wasVisible) {
+    explainCard.classList.remove('visible');
+    requestAnimationFrame(() => {
+      if (explainCard.classList.contains('is-open')) {
+        explainCard.classList.add('visible');
+      }
+    });
+  } else {
+    explainCard.classList.add('visible');
+  }
 
   explainWord.textContent = params.selectedText;
   explainPos.style.display = 'none';
@@ -1038,6 +1080,7 @@ async function openExplainPopover(params) {
   });
 
   if (seq !== explainSeq) return;
+  explainCard.classList.remove('is-loading');
   if (!res?.ok || !res.data) {
     explainBody.textContent = res?.error || '深度解析失败，请检查大模型 API Key 设置。';
     return;
@@ -1468,7 +1511,7 @@ explainBackBtn?.addEventListener('click', (e) => {
 });
 
 explainCloseBtn.addEventListener('click', () => {
-  explainCard.classList.remove('visible');
+  explainCard.classList.remove('visible', 'is-open', 'is-loading');
   explainTrail = [];
   updateExplainBackBtn();
   stopAudio();
@@ -1483,7 +1526,7 @@ explainSpeakSelBtn.addEventListener('click', () => {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    explainCard.classList.remove('visible');
+    explainCard.classList.remove('visible', 'is-open', 'is-loading');
     explainTrail = [];
     updateExplainBackBtn();
     stopAudio();
@@ -1495,12 +1538,52 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+// Localized border spotlight + restrained <=2deg tilt ONLY on empty dropzone (ZERO tilt on readerView)
+if (dropzone) {
+  let spotRaf = null;
+  let pendingX = 0;
+  let pendingY = 0;
+  const prefersReduced = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  dropzone.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch') return;
+    pendingX = e.clientX;
+    pendingY = e.clientY;
+    if (spotRaf !== null) return;
+    spotRaf = requestAnimationFrame(() => {
+      spotRaf = null;
+      const rect = dropzone.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const x = pendingX - rect.left;
+      const y = pendingY - rect.top;
+      dropzone.style.setProperty('--mx', `${x.toFixed(1)}px`);
+      dropzone.style.setProperty('--my', `${y.toFixed(1)}px`);
+      dropzone.style.setProperty('--spot-opacity', '1');
+      if (!prefersReduced()) {
+        const nx = (x / rect.width - 0.5) * 2;
+        const ny = (y / rect.height - 0.5) * 2;
+        const rx = (-ny * 1.8).toFixed(2);
+        const ry = (nx * 1.8).toFixed(2);
+        dropzone.style.transform = `perspective(960px) rotateX(${rx}deg) rotateY(${ry}deg)`;
+      }
+    });
+  }, { passive: true });
+  dropzone.addEventListener('pointerleave', () => {
+    if (spotRaf !== null) {
+      cancelAnimationFrame(spotRaf);
+      spotRaf = null;
+    }
+    dropzone.style.setProperty('--spot-opacity', '0');
+    dropzone.style.transform = '';
+  }, { passive: true });
+}
+
 // Full-window drag & drop support
 let dragDepth = 0;
 window.addEventListener('dragenter', (e) => {
   e.preventDefault();
   dragDepth++;
   dragOverlay.classList.add('visible');
+  if (crystalPanel) crystalPanel.classList.add('is-drag');
 });
 window.addEventListener('dragover', (e) => {
   e.preventDefault();
@@ -1508,12 +1591,16 @@ window.addEventListener('dragover', (e) => {
 window.addEventListener('dragleave', (e) => {
   e.preventDefault();
   dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) dragOverlay.classList.remove('visible');
+  if (dragDepth === 0) {
+    dragOverlay.classList.remove('visible');
+    if (crystalPanel) crystalPanel.classList.remove('is-drag');
+  }
 });
 window.addEventListener('drop', (e) => {
   e.preventDefault();
   dragDepth = 0;
   dragOverlay.classList.remove('visible');
+  if (crystalPanel) crystalPanel.classList.remove('is-drag');
   const file = e.dataTransfer?.files?.[0];
   if (file) void handleFileObject(file);
 });
@@ -1569,12 +1656,16 @@ async function boot() {
   const sourceUrl = params.get('sourceUrl');
   if (sourceUrl) {
     try {
+      const parsedSourceUrl = new URL(sourceUrl);
+      if (!['http:', 'https:', 'file:'].includes(parsedSourceUrl.protocol)) {
+        throw new Error('仅支持读取 http / https / file 协议文档');
+      }
       dropTitle.textContent = '正在读取页面文档…';
-      const resp = await fetch(sourceUrl);
+      const resp = await fetch(parsedSourceUrl.href);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const buf = await resp.arrayBuffer();
       const ct = resp.headers.get('content-type') || '';
-      const urlName = decodeURIComponent(sourceUrl.split('?')[0].split('/').pop() || 'document.pdf');
+      const urlName = decodeURIComponent(parsedSourceUrl.pathname.split('/').pop() || 'document.pdf');
       await loadDocumentFromBuffer(buf, urlName, ct);
     } catch (err) {
       dropTitle.textContent = '无法自动读取该本地文件，请直接把文件拖到本页面即可打开';

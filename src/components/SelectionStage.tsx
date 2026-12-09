@@ -1,12 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Languages, Play, Sun, Moon, Volume2, Square, Download, ArrowLeftRight } from 'lucide-react';
+import { Languages, Play, Sun, Moon, Volume2, Square, Download, ArrowLeftRight, Copy, Check } from 'lucide-react';
 import { READING_PASSAGES } from '../data/passages';
 import type { ExtensionConfig, TranslationResult } from '../types';
 import type { PopoverAnchor } from './CrystalPopover';
+import {
+  ElasticPillIndicator,
+  SpotlightOverlay,
+  useElasticPill,
+  useSpotlightPointer,
+} from './GlassMotionPrimitives';
 
 const LIGHT_BACKDROP = '/src/assets/images/crystal_light_backdrop_1796290783383.jpg';
 const DARK_BACKDROP = '/src/assets/images/crystal_dark_backdrop_1796290784912.jpg';
+
+const HISTORY_PROVIDER_LABEL: Record<string, string> = {
+  deepseek: 'DeepSeek',
+  gemini: 'Gemini',
+  qwen: 'Qwen',
+  youdao: '有道',
+  bing: '必应',
+  google: 'Google',
+};
 
 interface SelectionStageProps {
   config: ExtensionConfig;
@@ -14,6 +29,7 @@ interface SelectionStageProps {
   onToggleDark: () => void;
   onToggleDirection: () => void;
   onTriggerTranslate: (text: string, anchor: PopoverAnchor) => void;
+  onReopenHistoryItem: (item: TranslationResult, anchor: PopoverAnchor) => void;
   onDownloadExtension: () => void;
   downloading: boolean;
   history: TranslationResult[];
@@ -27,6 +43,7 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
   onToggleDark,
   onToggleDirection,
   onTriggerTranslate,
+  onReopenHistoryItem,
   onDownloadExtension,
   downloading,
   history,
@@ -39,26 +56,40 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
   );
   const [microTrigger, setMicroTrigger] = useState<{ text: string; x: number; y: number } | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
+  const [copiedHistoryTs, setCopiedHistoryTs] = useState<number | null>(null);
+  const copyHistoryTimerRef = useRef<number | null>(null);
 
   const stageCardRef = useRef<HTMLDivElement>(null);
-  const stageCardRectRef = useRef<{ left: number; top: number } | null>(null);
+  const tabTrackRef = useRef<HTMLDivElement>(null);
   const firstParagraphRef = useRef<HTMLParagraphElement>(null);
   const mouseUpTimerRef = useRef<number | null>(null);
-  const sheenRafRef = useRef<number | null>(null);
+
+  const tabPillRef = useElasticPill(tabTrackRef, activePassageId);
+  // Localized border spotlight only — ZERO 3D tilt so reading text stays razor-sharp and easy to select
+  const spotlightHandlers = useSpotlightPointer<HTMLDivElement>({ tiltDeg: 0 });
 
   useEffect(() => {
-    const invalidateRect = () => {
-      stageCardRectRef.current = null;
-    };
-    window.addEventListener('resize', invalidateRect, { passive: true });
-    window.addEventListener('scroll', invalidateRect, { passive: true });
+    // Preload opposite theme backdrop during idle time for instant zero-flash theme toggles
+    const alt = new Image();
+    alt.decoding = 'async';
+    alt.src = isDark ? LIGHT_BACKDROP : DARK_BACKDROP;
     return () => {
-      window.removeEventListener('resize', invalidateRect);
-      window.removeEventListener('scroll', invalidateRect);
       if (mouseUpTimerRef.current !== null) window.clearTimeout(mouseUpTimerRef.current);
-      if (sheenRafRef.current !== null) window.cancelAnimationFrame(sheenRafRef.current);
+      if (copyHistoryTimerRef.current !== null) window.clearTimeout(copyHistoryTimerRef.current);
     };
-  }, []);
+  }, [isDark]);
+
+  // Dismiss floating micro-trigger cleanly if the page scrolls or resizes
+  useEffect(() => {
+    if (!microTrigger) return;
+    const dismiss = () => setMicroTrigger(null);
+    window.addEventListener('scroll', dismiss, { passive: true });
+    window.addEventListener('resize', dismiss, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', dismiss);
+      window.removeEventListener('resize', dismiss);
+    };
+  }, [microTrigger]);
 
   const activePassage = useMemo(
     () => READING_PASSAGES.find((p) => p.id === activePassageId) || READING_PASSAGES[0],
@@ -66,39 +97,13 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
   );
   const isCustomMode = activePassageId === 'custom';
 
-  const clampAnchor = useCallback((rawX: number, rawY: number): PopoverAnchor => {
+  const clampAnchor = useCallback((rawX: number, rawY: number, originX?: number, originY?: number): PopoverAnchor => {
     const cardW = 396;
     const cardH = 240;
     const x = Math.max(16, Math.min(window.innerWidth - cardW - 16, rawX));
     const preferBelow = rawY + cardH + 20 < window.innerHeight;
     const y = preferBelow ? Math.max(76, rawY + 12) : Math.max(76, rawY - cardH - 14);
-    return { x, y };
-  }, []);
-
-  const handleCardPointerEnter = useCallback(() => {
-    const card = stageCardRef.current;
-    if (!card) return;
-    const rect = card.getBoundingClientRect();
-    stageCardRectRef.current = { left: rect.left, top: rect.top };
-  }, []);
-
-  // Zero-re-render, zero-forced-reflow rAF pointer sheen update on reading surface
-  const handleCardPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    const card = stageCardRef.current;
-    if (!card || sheenRafRef.current !== null) return;
-    const clientX = e.clientX;
-    const clientY = e.clientY;
-    sheenRafRef.current = window.requestAnimationFrame(() => {
-      sheenRafRef.current = null;
-      let rect = stageCardRectRef.current;
-      if (!rect) {
-        const measured = card.getBoundingClientRect();
-        rect = { left: measured.left, top: measured.top };
-        stageCardRectRef.current = rect;
-      }
-      card.style.setProperty('--mx', `${Math.round(clientX - rect.left)}px`);
-      card.style.setProperty('--my', `${Math.round(clientY - rect.top)}px`);
-    });
+    return { x, y, originX, originY };
   }, []);
 
   const handleMouseUp = useCallback(
@@ -106,11 +111,29 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
       const altKey = e.altKey;
       const clientX = e.clientX;
       const clientY = e.clientY;
+      const targetEl = e.target as HTMLElement | null;
       if (mouseUpTimerRef.current !== null) window.clearTimeout(mouseUpTimerRef.current);
       mouseUpTimerRef.current = window.setTimeout(() => {
         mouseUpTimerRef.current = null;
-        const sel = window.getSelection();
-        const text = sel ? sel.toString().trim() : '';
+
+        let text = '';
+        let rect: DOMRect | null = null;
+        if (targetEl instanceof HTMLTextAreaElement || targetEl instanceof HTMLInputElement) {
+          const start = targetEl.selectionStart ?? 0;
+          const end = targetEl.selectionEnd ?? 0;
+          if (end > start) {
+            text = targetEl.value.slice(start, end).trim();
+          }
+        } else {
+          const sel = window.getSelection();
+          text = sel ? sel.toString().trim() : '';
+          const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+          const rawRect = range ? range.getBoundingClientRect() : null;
+          if (rawRect && (rawRect.width > 0 || rawRect.height > 0)) {
+            rect = rawRect;
+          }
+        }
+
         if (!text) {
           setMicroTrigger(null);
           return;
@@ -121,14 +144,12 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
           return;
         }
 
-        const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
-        const rect = range ? range.getBoundingClientRect() : null;
-        const baseX = rect && rect.width > 0 ? rect.left : clientX;
-        const baseY = rect && rect.height > 0 ? rect.bottom : clientY;
+        const baseX = rect ? rect.left : clientX;
+        const baseY = rect ? rect.bottom : clientY;
 
         if (config.triggerMode === 'instant') {
           setMicroTrigger(null);
-          onTriggerTranslate(text, clampAnchor(baseX, baseY));
+          onTriggerTranslate(text, clampAnchor(baseX, baseY, rect ? rect.left + rect.width / 2 : clientX, baseY));
         } else {
           const triggerX = Math.max(16, Math.min(window.innerWidth - 52, (rect ? rect.right : clientX) + 8));
           const triggerY = Math.max(72, Math.min(window.innerHeight - 52, baseY + 6));
@@ -138,6 +159,13 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
     },
     [clampAnchor, config.triggerMode, onTriggerTranslate],
   );
+
+  const handleCopyHistoryTranslation = useCallback(async (ts: number, text: string) => {
+    await navigator.clipboard.writeText(text).catch(() => {});
+    setCopiedHistoryTs(ts);
+    if (copyHistoryTimerRef.current !== null) window.clearTimeout(copyHistoryTimerRef.current);
+    copyHistoryTimerRef.current = window.setTimeout(() => setCopiedHistoryTs(null), 1300);
+  }, []);
 
   const handleDemoHighlight = useCallback(() => {
     setMicroTrigger(null);
@@ -172,6 +200,8 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
             src={isDark ? DARK_BACKDROP : LIGHT_BACKDROP}
             alt=""
             aria-hidden="true"
+            decoding="async"
+            fetchPriority="high"
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
             className="h-full w-full object-cover opacity-50 dark:opacity-45 scale-[1.01] transition-opacity duration-300"
@@ -199,30 +229,34 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
         {/* Interactive Reading Surface */}
         <div
           ref={stageCardRef}
-          onPointerEnter={handleCardPointerEnter}
-          onPointerMove={handleCardPointerMove}
-          className="crystal-panel crystal-sheen rounded-[28px] overflow-hidden transition-colors duration-200"
+          onPointerMove={spotlightHandlers.onPointerMove}
+          onPointerLeave={spotlightHandlers.onPointerLeave}
+          className="crystal-panel rounded-[28px] overflow-hidden transition-colors duration-200"
         >
+          <SpotlightOverlay />
           {/* Workspace Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-4 px-6 py-4 border-b border-slate-900/[0.06] dark:border-white/[0.08]">
             <div
-              className="liquid-segment flex items-center gap-1 p-1 rounded-xl"
+              ref={tabTrackRef}
+              className="liquid-segment gm-pill-track flex items-center gap-1 p-1 rounded-xl"
               role="tablist"
               aria-label="选择测试文本"
             >
+              <ElasticPillIndicator pillRef={tabPillRef} variant="segment" className="rounded-lg" />
               {READING_PASSAGES.map((p) => (
                 <button
                   key={p.id}
                   type="button"
                   role="tab"
+                  data-pill-key={p.id}
                   aria-selected={activePassageId === p.id}
                   onClick={() => {
                     setActivePassageId(p.id);
                     setMicroTrigger(null);
                   }}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`relative z-10 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
                     activePassageId === p.id
-                      ? 'liquid-segment-active'
+                      ? 'text-slate-950 dark:text-white'
                       : 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-white'
                   }`}
                 >
@@ -232,14 +266,15 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
               <button
                 type="button"
                 role="tab"
+                data-pill-key="custom"
                 aria-selected={isCustomMode}
                 onClick={() => {
                   setActivePassageId('custom');
                   setMicroTrigger(null);
                 }}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`relative z-10 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
                   isCustomMode
-                    ? 'liquid-segment-active'
+                    ? 'text-slate-950 dark:text-white'
                     : 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-white'
                 }`}
               >
@@ -296,7 +331,6 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
                 <textarea
                   value={customText}
                   onChange={(e) => setCustomText(e.target.value)}
-                  onMouseUp={handleMouseUp}
                   rows={5}
                   className="liquid-input w-full rounded-2xl px-5 py-4 text-[16px] leading-[1.78] text-slate-800 dark:text-slate-100 resize-y"
                 />
@@ -338,9 +372,11 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
               <span>当前引擎：{activeModelDisplay}</span>
               <span aria-hidden="true">·</span>
               <span>
-                TTS：{config.ttsEngine === 'gemini-tts'
-                  ? `Gemini-TTS · ${config.geminiTtsModel} (${config.voicePersona})`
-                  : `Chirp 3: HD · ${config.voicePersona}（中英双语）`}
+                TTS：{config.ttsEngine === 'edge-tts'
+                  ? `微软神经语音 · ${config.edgeVoice.replace(/^(en-US|zh-CN|en-GB)-|MultilingualNeural$|Neural$/g, '')}（免 Key）`
+                  : config.ttsEngine === 'gemini-tts'
+                    ? `Gemini-TTS · ${config.geminiTtsModel} (${config.voicePersona})`
+                    : `Chirp 3: HD · ${config.voicePersona}（中英双语）`}
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">语速 {config.speakingRate.toFixed(2)}×</span>
@@ -358,29 +394,47 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
           </div>
         </div>
 
-        {/* Recent Translations Strip (appears cleanly once the user translates) */}
+        {/* Recent Translations Strip (clickable to reopen in floating popover with 0ms cache) */}
         {history.length > 0 && (
           <div className="mt-8">
             <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-medium text-slate-700 dark:text-slate-300">最近划词朗读记录</h3>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-medium text-slate-700 dark:text-slate-300">最近划词朗读记录</h3>
+                <span className="text-xs text-slate-400 dark:text-slate-500">点击条目可即时唤出翻译卡片</span>
+              </div>
               <span className="text-xs text-slate-400 font-mono tabular-nums">{history.length} 条</span>
             </div>
             <div className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.08] border-y border-slate-900/[0.06] dark:border-white/[0.08]">
               {history.slice(0, 4).map((item) => {
                 const srcKey = `${item.timestamp}-src`;
                 const tgtKey = `${item.timestamp}-tgt`;
+                const isCopied = copiedHistoryTs === item.timestamp;
                 return (
                   <div
                     key={item.timestamp}
-                    className="py-3.5 grid grid-cols-1 md:grid-cols-2 gap-3 md:gap-8 items-start"
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      onReopenHistoryItem(item, clampAnchor(rect.left + 24, rect.top, e.clientX, e.clientY));
+                    }}
+                    className="py-3.5 px-2 -mx-2 rounded-xl grid grid-cols-1 md:grid-cols-2 gap-3 md:gap-8 items-start hover:bg-slate-900/[0.025] dark:hover:bg-white/[0.03] transition-colors cursor-pointer group"
                   >
                     <div className="flex items-start justify-between gap-3">
-                      <p className="text-[13.5px] leading-relaxed text-slate-600 dark:text-slate-400 line-clamp-2">
-                        {item.sourceText}
-                      </p>
+                      <div className="min-w-0 space-y-1">
+                        <p className="text-[13.5px] leading-relaxed text-slate-600 dark:text-slate-400 group-hover:text-slate-900 dark:group-hover:text-slate-200 transition-colors line-clamp-2">
+                          {item.sourceText}
+                        </p>
+                        <div className="text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums">
+                          {HISTORY_PROVIDER_LABEL[item.provider] || item.provider}
+                          <span className="mx-1.5" aria-hidden="true">·</span>
+                          {item.elapsedMs}ms
+                        </div>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => onSpeakText(item.sourceText, item.sourceLang, srcKey)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSpeakText(item.sourceText, item.sourceLang, srcKey);
+                        }}
                         aria-label="朗读历史原文"
                         title="朗读原文"
                         className={`shrink-0 w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors cursor-pointer ${
@@ -396,19 +450,36 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
                       <p className="text-[14px] leading-relaxed font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
                         {item.translatedText}
                       </p>
-                      <button
-                        type="button"
-                        onClick={() => onSpeakText(item.translatedText, item.targetLang, tgtKey)}
-                        aria-label="朗读历史译文"
-                        title="朗读译文"
-                        className={`shrink-0 w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors cursor-pointer ${
-                          speakingHistoryKey === tgtKey
-                            ? 'bg-[#0071e3]/12 text-[#0071e3] dark:text-[#60aeff]'
-                            : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                        }`}
-                      >
-                        {speakingHistoryKey === tgtKey ? <Square className="w-3 h-3 fill-current" /> : <Volume2 className="w-3.5 h-3.5" />}
-                      </button>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleCopyHistoryTranslation(item.timestamp, item.translatedText);
+                          }}
+                          aria-label="复制历史译文"
+                          title={isCopied ? '已复制译文' : '复制译文'}
+                          className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+                        >
+                          {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSpeakText(item.translatedText, item.targetLang, tgtKey);
+                          }}
+                          aria-label="朗读历史译文"
+                          title="朗读译文"
+                          className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors cursor-pointer ${
+                            speakingHistoryKey === tgtKey
+                              ? 'bg-[#0071e3]/12 text-[#0071e3] dark:text-[#60aeff]'
+                              : 'text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {speakingHistoryKey === tgtKey ? <Square className="w-3 h-3 fill-current" /> : <Volume2 className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -431,7 +502,10 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
             onClick={() => {
               const target = microTrigger;
               setMicroTrigger(null);
-              onTriggerTranslate(target.text, clampAnchor(target.x - 160, target.y));
+              onTriggerTranslate(
+                target.text,
+                clampAnchor(target.x - 160, target.y, target.x + 18, target.y + 18),
+              );
             }}
             style={{ left: `${microTrigger.x}px`, top: `${microTrigger.y}px` }}
             aria-label="使用 Lumina 翻译选中文本"

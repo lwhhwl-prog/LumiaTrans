@@ -10,10 +10,13 @@ import {
   type WordInsightsResult,
 } from '../types';
 import { PhoneticAccentStrip, WordEtymologyBlock } from './WordEtymologyBlock';
+import { BorderBeamOverlay, ElasticPillIndicator, useElasticPill } from './GlassMotionPrimitives';
 
 export interface PopoverAnchor {
   x: number;
   y: number;
+  originX?: number;
+  originY?: number;
 }
 
 interface CrystalPopoverProps {
@@ -180,6 +183,21 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
   const offsetRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const isOverflowActive = OVERFLOW_QUICK_PROVIDERS.includes(provider);
+  const activeFooterPillKey = isOverflowActive || moreMenuOpen ? '__more__' : provider;
+  const footerPillRef = useElasticPill(moreMenuRef, activeFooterPillKey, {
+    deps: [visible, isOverflowActive, moreMenuOpen, provider],
+  });
+  const isBeamActive = loading || loadingAudioRole !== null || loadingAccent !== null;
+
+  // Compute transform-origin relative to the popover card so it morphs cleanly out of the micro-trigger icon
+  const morphOriginX =
+    typeof anchor.originX === 'number'
+      ? Math.max(18, Math.min(size.width - 18, Math.round(anchor.originX - anchor.x)))
+      : Math.round(size.width / 2);
+  const morphOriginY =
+    typeof anchor.originY === 'number'
+      ? Math.max(12, Math.min(240, Math.round(anchor.originY - anchor.y)))
+      : 16;
 
   // Reset compositor drag offset & close overflow menu whenever popover moves or closes
   useEffect(() => {
@@ -245,12 +263,13 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
         setMoreMenuOpen(false);
         onSwitchProvider(ALL_QUICK_PROVIDERS[idx]);
       } else if (e.key === 'Escape' && moreMenuOpen) {
-        e.stopPropagation();
+        e.preventDefault();
+        e.stopImmediatePropagation();
         setMoreMenuOpen(false);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [visible, moreMenuOpen, onSwitchProvider, wordTrail.length, onBackWordTrail]);
 
   // Clean up any active drag/resize listener or copy timer on unmount
@@ -283,21 +302,24 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
     copyTimerRef.current = window.setTimeout(() => setCopied(false), 1400);
   }, [translatedText]);
 
-  // Zero-re-render, rAF-coalesced GPU transform drag (listeners attached ONLY while dragging)
+  // Zero-re-render, rAF-coalesced GPU transform drag (unified mouse/touch/stylus via Pointer Events)
   const handleDragStart = useCallback(
-    (e: React.MouseEvent) => {
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
       if ((e.target as HTMLElement).closest('button, a')) return;
       if (dragCleanupRef.current) dragCleanupRef.current();
 
+      const outer = outerRef.current;
       const startX = e.clientX;
       const startY = e.clientY;
       const baseX = offsetRef.current.dx;
       const baseY = offsetRef.current.dy;
-      const cardW = outerRef.current?.offsetWidth || size.width;
-      const cardH = outerRef.current?.offsetHeight || 220;
+      const cardW = outer?.offsetWidth || size.width;
+      const cardH = outer?.offsetHeight || 220;
       let pendingDx = baseX;
       let pendingDy = baseY;
       let rafId: number | null = null;
+      if (outer) outer.style.willChange = 'transform';
 
       const flush = () => {
         rafId = null;
@@ -306,7 +328,7 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
         }
       };
 
-      const onMove = (ev: MouseEvent) => {
+      const onMove = (ev: PointerEvent) => {
         const minDx = 8 - anchor.x;
         const maxDx = Math.max(minDx, window.innerWidth - Math.min(cardW, window.innerWidth - 16) - 8 - anchor.x);
         const minDy = 8 - anchor.y;
@@ -320,8 +342,11 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
       };
 
       const cleanup = () => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', cleanup);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', cleanup);
+        window.removeEventListener('pointercancel', cleanup);
+        window.removeEventListener('blur', cleanup);
+        if (outerRef.current) outerRef.current.style.willChange = '';
         if (rafId !== null) {
           window.cancelAnimationFrame(rafId);
           rafId = null;
@@ -330,8 +355,10 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
       };
 
       dragCleanupRef.current = cleanup;
-      window.addEventListener('mousemove', onMove, { passive: true });
-      window.addEventListener('mouseup', cleanup, { passive: true });
+      window.addEventListener('pointermove', onMove, { passive: true });
+      window.addEventListener('pointerup', cleanup, { passive: true });
+      window.addEventListener('pointercancel', cleanup, { passive: true });
+      window.addEventListener('blur', cleanup, { passive: true });
     },
     [anchor.x, anchor.y, size.width],
   );
@@ -405,6 +432,7 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', cleanup);
         window.removeEventListener('pointercancel', cleanup);
+        window.removeEventListener('blur', cleanup);
         if (rafId !== null) {
           window.cancelAnimationFrame(rafId);
           rafId = null;
@@ -422,6 +450,7 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
       window.addEventListener('pointermove', onMove, { passive: true });
       window.addEventListener('pointerup', cleanup, { passive: true });
       window.addEventListener('pointercancel', cleanup, { passive: true });
+      window.addEventListener('blur', cleanup, { passive: true });
     },
     [anchor.x, persistSize, size.height, size.width],
   );
@@ -440,25 +469,31 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
             width: `${size.width}px`,
             transform: 'translate3d(0px, 0px, 0px)',
           }}
-          className="fixed z-50 max-w-[calc(100vw-24px)] will-change-transform"
+          className="fixed z-50 max-w-[calc(100vw-24px)]"
         >
           <motion.div
             ref={cardRef}
             role="dialog"
             aria-label="Lumina 划词翻译卡片"
-            style={size.height ? { height: `${size.height}px` } : undefined}
-            initial={{ opacity: 0, y: 8, scale: 0.965 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 6, scale: 0.975 }}
-            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            style={{
+              ...(size.height ? { height: `${size.height}px` } : {}),
+              transformOrigin: `${morphOriginX}px ${morphOriginY}px`,
+            }}
+            initial={{ opacity: 0, scale: 0.88, y: 4 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.92, y: 3 }}
+            transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
             onMouseDown={(e) => e.stopPropagation()}
             className="crystal-popover relative flex flex-col max-h-[calc(100vh-24px)] rounded-[24px] overflow-visible text-slate-900 dark:text-slate-100 select-text"
           >
+            {/* State-driven orbiting border beam: visible strictly while translating or fetching audio */}
+            <BorderBeamOverlay active={isBeamActive} />
+
             {/* Header: draggable specular glass strip */}
             <div
-              onMouseDown={handleDragStart}
+              onPointerDown={handleDragStart}
               title="按住拖动窗口位置"
-              className="relative z-10 shrink-0 flex items-center justify-between px-4 py-2.5 rounded-t-[24px] border-b border-slate-900/[0.06] dark:border-white/[0.09] cursor-grab active:cursor-grabbing select-none"
+              className="relative z-10 shrink-0 flex items-center justify-between px-4 py-2.5 rounded-t-[24px] border-b border-slate-900/[0.06] dark:border-white/[0.09] cursor-grab active:cursor-grabbing select-none touch-none"
             >
               <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 min-w-0">
                 {wordTrail.length > 0 && onBackWordTrail ? (
@@ -659,20 +694,27 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
 
             {/* Footer: Plan A Quick Switcher (3 Pinned + Smart Overflow Menu) & Corner Notice/TTS */}
             <div className="relative z-20 shrink-0 flex items-center justify-between gap-2 pl-3.5 pr-4 py-2 rounded-b-[24px] border-t border-slate-900/[0.06] dark:border-white/[0.09] bg-white/35 dark:bg-white/[0.025]">
-              <div ref={moreMenuRef} className="relative flex items-center gap-0.5" role="group" aria-label="快速切换翻译引擎">
+              <div
+                ref={moreMenuRef}
+                className="gm-pill-track relative flex items-center gap-0.5 shrink-0"
+                role="group"
+                aria-label="快速切换翻译引擎"
+              >
+                <ElasticPillIndicator pillRef={footerPillRef} variant="accent" className="rounded-lg" />
                 {PINNED_QUICK_PROVIDERS.map((id, idx) => (
                   <button
                     key={id}
                     type="button"
+                    data-pill-key={id}
                     onClick={() => {
                       setMoreMenuOpen(false);
                       onSwitchProvider(id);
                     }}
                     title={`${PROVIDER_META[id].label}（快捷键 ${idx + 1}）`}
-                    className={`px-2 py-1 text-[11.5px] font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      provider === id
-                        ? 'bg-[#0071e3]/14 text-[#0071e3] dark:bg-[#3898ff]/22 dark:text-[#60aeff]'
-                        : 'text-slate-500 hover:text-slate-900 hover:bg-slate-900/[0.05] dark:text-slate-400 dark:hover:text-white dark:hover:bg-white/[0.08]'
+                    className={`relative z-10 inline-flex items-center justify-center h-[26px] px-2 text-[11.5px] leading-none font-medium rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                      provider === id && !moreMenuOpen
+                        ? 'text-[#0071e3] dark:text-[#60aeff]'
+                        : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
                     }`}
                   >
                     {PROVIDER_META[id].shortLabel}
@@ -680,96 +722,104 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                 ))}
 
                 {/* 4th Smart Overflow Slot: shows active overflow engine or '更多' */}
-                <div>
+                <div className="relative z-10 inline-flex items-center shrink-0">
                   <button
                     type="button"
+                    data-pill-key="__more__"
                     onClick={() => setMoreMenuOpen((v) => !v)}
                     aria-expanded={moreMenuOpen}
                     aria-haspopup="menu"
-                    title="更多引擎：Google 翻译 · Gemini · 通义千问（快捷键 1-6）"
-                    className={`inline-flex items-center gap-0.5 px-2 py-1 text-[11.5px] font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    title="更多引擎：Gemini · 通义千问 · Google（快捷键 1-6）"
+                    className={`inline-flex items-center justify-center gap-0.5 h-[26px] px-2 text-[11.5px] leading-none font-medium rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
                       isOverflowActive || moreMenuOpen
-                        ? 'bg-[#0071e3]/14 text-[#0071e3] dark:bg-[#3898ff]/22 dark:text-[#60aeff]'
-                        : 'text-slate-500 hover:text-slate-900 hover:bg-slate-900/[0.05] dark:text-slate-400 dark:hover:text-white dark:hover:bg-white/[0.08]'
+                        ? 'text-[#0071e3] dark:text-[#60aeff]'
+                        : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
                     }`}
                   >
                     <span>{isOverflowActive ? PROVIDER_META[provider].shortLabel : '更多'}</span>
-                    <ChevronDown className={`w-3 h-3 transition-transform duration-150 ${moreMenuOpen ? 'rotate-180' : ''}`} />
+                    <ChevronDown className={`w-3 h-3 shrink-0 transition-transform duration-200 ${moreMenuOpen ? 'rotate-180' : ''}`} />
                   </button>
 
-                  {moreMenuOpen && (
-                    <div
-                      role="menu"
-                      aria-label="全部翻译引擎"
-                      className="crystal-popover absolute bottom-[calc(100%+10px)] left-0 z-30 w-[252px] rounded-2xl p-2 space-y-2"
-                    >
-                      <div>
-                        <div className="px-2 pb-1 text-[10px] font-medium text-slate-400 dark:text-slate-500 flex items-center justify-between">
-                          <span>免配置免费</span>
-                          <span>免 Key</span>
+                  <AnimatePresence>
+                    {moreMenuOpen && (
+                      <motion.div
+                        role="menu"
+                        aria-label="全部翻译引擎"
+                        initial={{ opacity: 0, scale: 0.94, y: 6 }}
+                        animate={{ opacity: 1, scale: 1, y: 0 }}
+                        exit={{ opacity: 0, scale: 0.95, y: 4 }}
+                        transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                        style={{ transformOrigin: 'bottom left' }}
+                        className="crystal-popover absolute bottom-[calc(100%+10px)] left-0 z-30 w-[244px] rounded-2xl p-2 space-y-2"
+                      >
+                        <div>
+                          <div className="px-2 pb-1 text-[10px] font-medium text-slate-400 dark:text-slate-500 flex items-center justify-between">
+                            <span>免配置免费</span>
+                            <span>免 Key</span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1">
+                            {FREE_MENU_PROVIDERS.map((id) => {
+                              const shortcut = ALL_QUICK_PROVIDERS.indexOf(id) + 1;
+                              const active = provider === id;
+                              return (
+                                <button
+                                  key={id}
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setMoreMenuOpen(false);
+                                    onSwitchProvider(id);
+                                  }}
+                                  className={`flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-xl text-[11.5px] font-medium transition-colors cursor-pointer ${
+                                    active
+                                      ? 'bg-[#0071e3]/14 text-[#0071e3] dark:bg-[#3898ff]/22 dark:text-[#60aeff]'
+                                      : 'text-slate-700 hover:bg-slate-900/[0.05] dark:text-slate-200 dark:hover:bg-white/[0.08]'
+                                  }`}
+                                >
+                                  <span className="truncate">{PROVIDER_META[id].shortLabel}</span>
+                                  <span className="text-[10px] font-mono text-slate-400 shrink-0">{shortcut}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
-                        <div className="grid grid-cols-2 gap-1">
-                          {FREE_MENU_PROVIDERS.map((id) => {
-                            const shortcut = ALL_QUICK_PROVIDERS.indexOf(id) + 1;
-                            const active = provider === id;
-                            return (
-                              <button
-                                key={id}
-                                type="button"
-                                role="menuitem"
-                                onClick={() => {
-                                  setMoreMenuOpen(false);
-                                  onSwitchProvider(id);
-                                }}
-                                className={`flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-xl text-[11.5px] font-medium transition-colors cursor-pointer ${
-                                  active
-                                    ? 'bg-[#0071e3]/14 text-[#0071e3] dark:bg-[#3898ff]/22 dark:text-[#60aeff]'
-                                    : 'text-slate-700 hover:bg-slate-900/[0.05] dark:text-slate-200 dark:hover:bg-white/[0.08]'
-                                }`}
-                              >
-                                <span className="truncate">{PROVIDER_META[id].label}</span>
-                                <span className="text-[10px] font-mono text-slate-400 shrink-0">{shortcut}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
 
-                      <div className="h-px bg-slate-900/[0.07] dark:bg-white/[0.09]" />
+                        <div className="h-px bg-slate-900/[0.07] dark:bg-white/[0.09]" />
 
-                      <div>
-                        <div className="px-2 pb-1 text-[10px] font-medium text-slate-400 dark:text-slate-500 flex items-center justify-between">
-                          <span>AI 与词典引擎</span>
-                          <span>按 1–6 秒切</span>
+                        <div>
+                          <div className="px-2 pb-1 text-[10px] font-medium text-slate-400 dark:text-slate-500 flex items-center justify-between">
+                            <span>AI 与词典引擎</span>
+                            <span>按 1–6 秒切</span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1">
+                            {AI_MENU_PROVIDERS.map((id) => {
+                              const shortcut = ALL_QUICK_PROVIDERS.indexOf(id) + 1;
+                              const active = provider === id;
+                              return (
+                                <button
+                                  key={id}
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setMoreMenuOpen(false);
+                                    onSwitchProvider(id);
+                                  }}
+                                  className={`flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-xl text-[11.5px] font-medium transition-colors cursor-pointer ${
+                                    active
+                                      ? 'bg-[#0071e3]/14 text-[#0071e3] dark:bg-[#3898ff]/22 dark:text-[#60aeff]'
+                                      : 'text-slate-700 hover:bg-slate-900/[0.05] dark:text-slate-200 dark:hover:bg-white/[0.08]'
+                                  }`}
+                                >
+                                  <span className="truncate">{PROVIDER_META[id].shortLabel}</span>
+                                  <span className="text-[10px] font-mono text-slate-400 shrink-0">{shortcut}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
-                        <div className="grid grid-cols-2 gap-1">
-                          {AI_MENU_PROVIDERS.map((id) => {
-                            const shortcut = ALL_QUICK_PROVIDERS.indexOf(id) + 1;
-                            const active = provider === id;
-                            return (
-                              <button
-                                key={id}
-                                type="button"
-                                role="menuitem"
-                                onClick={() => {
-                                  setMoreMenuOpen(false);
-                                  onSwitchProvider(id);
-                                }}
-                                className={`flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-xl text-[11.5px] font-medium transition-colors cursor-pointer ${
-                                  active
-                                    ? 'bg-[#0071e3]/14 text-[#0071e3] dark:bg-[#3898ff]/22 dark:text-[#60aeff]'
-                                    : 'text-slate-700 hover:bg-slate-900/[0.05] dark:text-slate-200 dark:hover:bg-white/[0.08]'
-                                }`}
-                              >
-                                <span className="truncate">{PROVIDER_META[id].shortLabel}</span>
-                                <span className="text-[10px] font-mono text-slate-400 shrink-0">{shortcut}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </div>
-                  )}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </div>
               </div>
               <span

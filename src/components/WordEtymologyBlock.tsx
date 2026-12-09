@@ -24,7 +24,7 @@ export const PhoneticAccentStrip: React.FC<PhoneticAccentStripProps> = React.mem
   compact = false,
 }) => {
   const usIpa = (phoneticUs || fallbackPhonetic || '').trim();
-  const ukIpa = (phoneticUk || (!phoneticUs ? '' : '')).trim();
+  const ukIpa = (phoneticUk || '').trim();
   if (!word || (!usIpa && !ukIpa)) return null;
 
   const renderBtn = (accent: 'en-US' | 'en-GB', label: string, ipa: string) => {
@@ -133,88 +133,90 @@ export const WordEtymologyBlock: React.FC<WordEtymologyBlockProps> = React.memo(
         </span>
       </button>
 
-      {expanded && (
-        <div className="mt-2 space-y-2 pl-0.5">
-          {loading ? (
-            <div className="space-y-1.5 py-0.5" aria-busy="true">
-              <div className="h-3 w-[74%] rounded crystal-shimmer" />
-              <div className="h-3 w-[88%] rounded crystal-shimmer" />
-            </div>
-          ) : etymology?.hasEtymology ? (
-            <>
-              {/* Morpheme formula (restrained typography, bold root, zero pills) */}
-              {etymology.parts.length > 0 && (
-                <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1 text-[12px] leading-snug">
-                  {etymology.parts.map((part, idx) => (
-                    <React.Fragment key={`${part.part}-${idx}`}>
-                      {idx > 0 && (
-                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-600 text-[11px]">
-                          +
+      <div className={`gm-collapse-grid ${expanded ? 'is-open' : ''}`} aria-hidden={!expanded}>
+        <div className="gm-collapse-inner">
+          <div className="pt-2 space-y-2 pl-0.5">
+            {loading ? (
+              <div className="space-y-1.5 py-0.5" aria-busy="true">
+                <div className="h-3 w-[74%] rounded crystal-shimmer" />
+                <div className="h-3 w-[88%] rounded crystal-shimmer" />
+              </div>
+            ) : etymology?.hasEtymology ? (
+              <>
+                {/* Morpheme formula (restrained typography, bold root, zero pills) */}
+                {etymology.parts.length > 0 && (
+                  <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1 text-[12px] leading-snug">
+                    {etymology.parts.map((part, idx) => (
+                      <React.Fragment key={`${part.part}-${idx}`}>
+                        {idx > 0 && (
+                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-600 text-[11px]">
+                            +
+                          </span>
+                        )}
+                        <span className="inline-flex items-baseline gap-1">
+                          <span
+                            className={
+                              part.kind === 'root'
+                                ? 'font-mono font-semibold text-slate-950 dark:text-white underline decoration-[#0071e3]/45 dark:decoration-[#60aeff]/55 underline-offset-4'
+                                : 'font-mono text-slate-600 dark:text-slate-300'
+                            }
+                          >
+                            {part.part}
+                          </span>
+                          {part.meaning && (
+                            <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                              {part.meaning}
+                            </span>
+                          )}
                         </span>
-                      )}
-                      <span className="inline-flex items-baseline gap-1">
-                        <span
-                          className={
-                            part.kind === 'root'
-                              ? 'font-mono font-semibold text-slate-950 dark:text-white underline decoration-[#0071e3]/45 dark:decoration-[#60aeff]/55 underline-offset-4'
-                              : 'font-mono text-slate-600 dark:text-slate-300'
-                          }
+                      </React.Fragment>
+                    ))}
+                  </div>
+                )}
+
+                {/* Concise 1-line memory hook */}
+                {etymology.mnemonic && (
+                  <p className="text-[12px] leading-relaxed text-slate-600 dark:text-slate-300">
+                    {etymology.mnemonic}
+                  </p>
+                )}
+
+                {/* Clickable cognate family links (in-place jump) */}
+                {etymology.cognates.length > 0 && (
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 pt-0.5 text-[11.5px]">
+                    <span className="text-slate-400 dark:text-slate-500 shrink-0">同根</span>
+                    {etymology.cognates.map((cog, idx) => (
+                      <React.Fragment key={`${cog.word}-${idx}`}>
+                        {idx > 0 && (
+                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                            ·
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectCognate(cog.word);
+                          }}
+                          title={`点击查看同根词 ${cog.word} 的释义与构词`}
+                          className="inline-flex items-baseline gap-1 text-left text-[#0071e3] dark:text-[#60aeff] hover:underline underline-offset-2 cursor-pointer"
                         >
-                          {part.part}
-                        </span>
-                        {part.meaning && (
-                          <span className="text-[11px] text-slate-400 dark:text-slate-500">
-                            {part.meaning}
-                          </span>
-                        )}
-                      </span>
-                    </React.Fragment>
-                  ))}
-                </div>
-              )}
-
-              {/* Concise 1-line memory hook */}
-              {etymology.mnemonic && (
-                <p className="text-[12px] leading-relaxed text-slate-600 dark:text-slate-300">
-                  {etymology.mnemonic}
-                </p>
-              )}
-
-              {/* Clickable cognate family links (in-place jump) */}
-              {etymology.cognates.length > 0 && (
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 pt-0.5 text-[11.5px]">
-                  <span className="text-slate-400 dark:text-slate-500 shrink-0">同根</span>
-                  {etymology.cognates.map((cog, idx) => (
-                    <React.Fragment key={cog.word}>
-                      {idx > 0 && (
-                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
-                          ·
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectCognate(cog.word);
-                        }}
-                        title={`点击查看同根词 ${cog.word} 的释义与构词`}
-                        className="inline-flex items-baseline gap-1 text-left text-[#0071e3] dark:text-[#60aeff] hover:underline underline-offset-2 cursor-pointer"
-                      >
-                        <span className="font-mono font-medium">{cog.word}</span>
-                        {cog.gloss && (
-                          <span className="text-[11px] text-slate-500 dark:text-slate-400 no-underline">
-                            {cog.gloss}
-                          </span>
-                        )}
-                      </button>
-                    </React.Fragment>
-                  ))}
-                </div>
-              )}
-            </>
-          ) : null}
+                          <span className="font-mono font-medium">{cog.word}</span>
+                          {cog.gloss && (
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400 no-underline">
+                              {cog.gloss}
+                            </span>
+                          )}
+                        </button>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                )}
+              </>
+            ) : null}
+          </div>
         </div>
-      )}
+      </div>
     </div>
   );
 });

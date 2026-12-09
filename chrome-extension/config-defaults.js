@@ -12,7 +12,7 @@ const LUMINA_DEFAULTS = {
     deepseek: 'deepseek-flash',
     qwen: 'qwen3.8-flash',
     youdao: 'general',
-    bing: 'edge-free',
+    bing: 'bing-web-free',
     google: 'gtx-free'
   },
   endpoints: {
@@ -20,7 +20,7 @@ const LUMINA_DEFAULTS = {
     deepseek: 'https://api.deepseek.com',
     qwen: 'https://maas.qianwenaiapi.com/compatible-mode/v1',
     youdao: 'https://openapi.youdao.com/api',
-    bing: 'https://www.bing.com/ttranslatev3',
+    bing: 'https://www.bing.com/translator',
     google: 'https://translate.googleapis.com/translate_a/single',
     geminiTts: 'https://generativelanguage.googleapis.com/v1beta'
   },
@@ -36,7 +36,9 @@ const LUMINA_DEFAULTS = {
   },
   tts: {
     enabled: true,
-    engine: 'google-cloud-tts', // 'google-cloud-tts' | 'gemini-tts'
+    engine: 'edge-tts', // 'edge-tts' | 'google-cloud-tts' | 'gemini-tts'
+    defaultMigratedToEdge: true,
+    edgeVoice: 'en-US-AvaMultilingualNeural',
     authMode: 'service_account', // 'service_account' | 'api_key'
     geminiTtsModel: 'gemini-3.8-flash-lite-tts',
     ttsStylePrompt: '',
@@ -86,6 +88,14 @@ const LUMINA_PROVIDER_MODELS = {
     { id: 'gemini-3.8-flash-tts', label: 'Gemini 3.8 Flash TTS（自然表现力）' },
     { id: 'gemini-2.5-flash-preview-tts', label: 'Gemini 2.5 Flash Preview TTS（经典轻量）' },
     { id: 'gemini-2.5-pro-preview-tts', label: 'Gemini 2.5 Pro Preview TTS（经典精读）' }
+  ],
+  edgeTts: [
+    { id: 'en-US-AvaMultilingualNeural', label: 'Ava · 旗舰双语女声（推荐）' },
+    { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓 (Xiaoxiao) · 中文女声（推荐）' },
+    { id: 'en-GB-SoniaNeural', label: 'Sonia · 英式女声' },
+    { id: 'en-US-AndrewMultilingualNeural', label: 'Andrew · 旗舰双语男声（推荐）' },
+    { id: 'zh-CN-YunxiNeural', label: '云希 (Yunxi) · 中文男声' },
+    { id: 'en-GB-RyanNeural', label: 'Ryan · 英式男声' }
   ]
 };
 

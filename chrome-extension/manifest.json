@@ -9,7 +9,8 @@
     "activeTab",
     "contextMenus",
     "scripting",
-    "offscreen"
+    "offscreen",
+    "declarativeNetRequest"
   ],
   "host_permissions": [
     "https://*/*",

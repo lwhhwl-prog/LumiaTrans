@@ -1,7 +1,7 @@
 export type ProviderId = 'gemini' | 'deepseek' | 'qwen' | 'youdao' | 'bing' | 'google';
 export const PINNED_QUICK_PROVIDERS: ProviderId[] = ['deepseek', 'youdao', 'bing'];
-export const OVERFLOW_QUICK_PROVIDERS: ProviderId[] = ['google', 'gemini', 'qwen'];
-export const ALL_QUICK_PROVIDERS: ProviderId[] = ['deepseek', 'youdao', 'bing', 'google', 'gemini', 'qwen'];
+export const OVERFLOW_QUICK_PROVIDERS: ProviderId[] = ['gemini', 'qwen', 'google'];
+export const ALL_QUICK_PROVIDERS: ProviderId[] = ['deepseek', 'youdao', 'bing', 'gemini', 'qwen', 'google'];
 
 export const PROVIDER_META: Record<
   ProviderId,
@@ -9,7 +9,7 @@ export const PROVIDER_META: Record<
 > = {
   deepseek: { shortLabel: 'DeepSeek', label: 'DeepSeek', group: 'ai', badge: 'AI', note: 'V4.1-Flash · 高性价比精翻' },
   youdao: { shortLabel: '有道', label: '有道翻译', group: 'ai', badge: '词典', note: '有道智云 v3 · 权威中英词典' },
-  bing: { shortLabel: '必应', label: '必应翻译', group: 'free', badge: '免 Key', note: '微软必应免费通道 · 国内直连稳定' },
+  bing: { shortLabel: '必应', label: '必应翻译', group: 'free', badge: '免 Key', note: '微软必应官方 · 国内直连稳定快速' },
   google: { shortLabel: 'Google', label: 'Google 翻译', group: 'free', badge: '免 Key', note: '免费神经翻译 · 不可达自动切必应' },
   gemini: { shortLabel: 'Gemini', label: 'Gemini', group: 'ai', badge: 'AI', note: 'Google Gemini · 深度语境理解' },
   qwen: { shortLabel: 'Qwen', label: '通义千问', group: 'ai', badge: 'AI', note: 'Qwen3.8 / Qwen-MT · 细腻中文语感' },
@@ -19,7 +19,7 @@ export type CrystalTheme = 'adaptive' | 'light' | 'dark';
 export type TranslationStyle = 'natural' | 'concise' | 'academic' | 'business';
 export type DeepSeekThinkingMode = 'disabled' | 'low' | 'high' | 'max';
 export type QwenThinkingMode = 'disabled' | 'enabled';
-export type TtsEngineId = 'google-cloud-tts' | 'gemini-tts';
+export type TtsEngineId = 'edge-tts' | 'google-cloud-tts' | 'gemini-tts';
 export type EnglishAccent = 'en-US' | 'en-GB';
 
 export interface ExtensionConfig {
@@ -39,6 +39,7 @@ export interface ExtensionConfig {
   triggerMode: TriggerMode;
   theme: CrystalTheme;
   ttsEngine: TtsEngineId;
+  edgeVoice: string;
   geminiTtsModel: string;
   geminiTtsEndpoint: string;
   ttsStylePrompt: string;
@@ -97,6 +98,7 @@ export interface ServerCapabilities {
   youdao: boolean;
   bing: boolean;
   google: boolean;
+  edgeTtsReady?: boolean;
   googleCloudTts: boolean;
   geminiTtsReady: boolean;
 }
@@ -117,7 +119,7 @@ export const DEFAULT_ENDPOINTS: Record<ProviderId, string> = {
   deepseek: 'https://api.deepseek.com',
   qwen: 'https://maas.qianwenaiapi.com/compatible-mode/v1',
   youdao: 'https://openapi.youdao.com/api',
-  bing: 'https://www.bing.com/ttranslatev3',
+  bing: 'https://www.bing.com/translator',
   google: 'https://translate.googleapis.com',
 };
 
@@ -140,7 +142,7 @@ export const ENDPOINT_PRESETS: Record<ProviderId, EndpointPreset[]> = {
     { label: '有道智云官方 v3', url: 'https://openapi.youdao.com/api' },
   ],
   bing: [
-    { label: '微软必应免 Key 通道', url: 'https://www.bing.com/ttranslatev3' },
+    { label: '微软必应官方免 Key 通道', url: 'https://www.bing.com/translator' },
   ],
   google: [
     { label: 'Google 官方免 Key 通道', url: 'https://translate.googleapis.com' },
@@ -195,7 +197,7 @@ export const MODEL_OPTIONS: Record<ProviderId, Array<{ id: string; label: string
     { id: 'finance', label: '金融财经（finance）', note: '有道智云 v3 · 金融财报与商业术语增强' },
   ],
   bing: [
-    { id: 'edge-bing-free', label: '微软必应免费通道（免 Key）', note: '微软必应免费翻译通道 · 国内直连稳定、支持文档批量对齐' },
+    { id: 'bing-web-free', label: '微软必应免费通道（免 Key）', note: '国内直连稳定快速，无需申请任何 API 密钥' },
   ],
   google: [
     { id: 'google-gtx-free', label: 'Google 免费翻译（免 Key）', note: 'Google 神经机器翻译 · 不可达时自动静默切换必应翻译' },
@@ -264,4 +266,63 @@ export const UNIFIED_BILINGUAL_VOICES: UnifiedVoiceOption[] = [
   { id: 'Fenrir', label: 'Fenrir · 双语男声', tier: 'Chirp 3: HD / Gemini-TTS', gender: '男声', note: '饱满有力、纪录片旁白感（双引擎原生支持）' },
   { id: 'Puck', label: 'Puck · 双语男声', tier: 'Chirp 3: HD / Gemini-TTS', gender: '男声', note: '轻快自然、日常口语感（双引擎原生支持）' },
   { id: 'Orus', label: 'Orus · 双语男声', tier: 'Chirp 3: HD / Gemini-TTS', gender: '男声', note: '理性冷静、科技论文感（双引擎原生支持）' },
+];
+
+export interface EdgeVoiceOption {
+  id: string;
+  label: string;
+  gender: '女声' | '男声';
+  localeTag: string;
+  note: string;
+  recommended?: boolean;
+}
+
+export const DEFAULT_EDGE_VOICE = 'en-US-AvaMultilingualNeural';
+
+export const EDGE_TTS_VOICES: EdgeVoiceOption[] = [
+  {
+    id: 'en-US-AvaMultilingualNeural',
+    label: 'Ava · 旗舰双语女声',
+    gender: '女声',
+    localeTag: '中英混读 / 美音',
+    note: '微软旗舰多语种神经音色，中英混排一句直出、自然温暖',
+    recommended: true,
+  },
+  {
+    id: 'zh-CN-XiaoxiaoNeural',
+    label: '晓晓 (Xiaoxiao) · 中文女声',
+    gender: '女声',
+    localeTag: '简体中文',
+    note: '微软最受欢迎中文女声，清晰亲切（读纯英自动切配对口音）',
+    recommended: true,
+  },
+  {
+    id: 'en-GB-SoniaNeural',
+    label: 'Sonia · 英式女声',
+    gender: '女声',
+    localeTag: '标准英音',
+    note: '优雅清晰伦敦英音（读中文时自动切晓晓女声）',
+  },
+  {
+    id: 'en-US-AndrewMultilingualNeural',
+    label: 'Andrew · 旗舰双语男声',
+    gender: '男声',
+    localeTag: '中英混读 / 美音',
+    note: '温暖播客质感男声，原生流畅中英混读',
+    recommended: true,
+  },
+  {
+    id: 'zh-CN-YunxiNeural',
+    label: '云希 (Yunxi) · 中文男声',
+    gender: '男声',
+    localeTag: '简体中文',
+    note: '沉稳自然中文男声，适合长文精读与双语对照',
+  },
+  {
+    id: 'en-GB-RyanNeural',
+    label: 'Ryan · 英式男声',
+    gender: '男声',
+    localeTag: '标准英音',
+    note: '地道沉稳英式男声（读中文时自动切云希男声）',
+  },
 ];

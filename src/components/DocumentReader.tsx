@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -32,6 +33,7 @@ import {
   subscribeEtymologyExpandedPref,
 } from '../lib/wordLookup';
 import { PhoneticAccentStrip, WordEtymologyBlock } from './WordEtymologyBlock';
+import { BorderBeamOverlay, SpotlightOverlay, useSpotlightPointer } from './GlassMotionPrimitives';
 import type { ExtensionConfig, ProviderId, WordEtymology } from '../types';
 
 interface DeepExplainResult {
@@ -433,7 +435,12 @@ export const DocumentReader = React.memo(function DocumentReader({
   const etymologyExpandedRef = useRef<boolean>(etymologyExpanded);
   const [etymologyLoading, setEtymologyLoading] = useState(false);
   const [explainTrail, setExplainTrail] = useState<ExplainTrailItem[]>([]);
+  const explainTrailRef = useRef<ExplainTrailItem[]>(explainTrail);
   const etymAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    explainTrailRef.current = explainTrail;
+  }, [explainTrail]);
 
   useEffect(() => {
     etymologyExpandedRef.current = etymologyExpanded;
@@ -533,7 +540,7 @@ export const DocumentReader = React.memo(function DocumentReader({
     }
   }, []);
 
-  // Zero-re-render GPU translate3d drag for the Deep Explain floating card
+  // Zero-re-render, rAF-coalesced GPU translate3d drag for the Deep Explain floating card
   const handleExplainHeaderPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if ((e.target as HTMLElement).closest('button, a')) return;
@@ -546,19 +553,32 @@ export const DocumentReader = React.memo(function DocumentReader({
       const cardW = card.offsetWidth || explainSize.width;
       dragStateRef.current = { startX, startY, dx: 0, dy: 0 };
       card.style.willChange = 'transform';
+      let rafId: number | null = null;
+
+      const flush = () => {
+        rafId = null;
+        const state = dragStateRef.current;
+        if (!state) return;
+        card.style.transform = `translate3d(${state.dx}px, ${state.dy}px, 0)`;
+      };
 
       const onMove = (ev: PointerEvent) => {
         const state = dragStateRef.current;
         if (!state) return;
         state.dx = ev.clientX - state.startX;
         state.dy = ev.clientY - state.startY;
-        card.style.transform = `translate3d(${state.dx}px, ${state.dy}px, 0)`;
+        if (rafId === null) rafId = window.requestAnimationFrame(flush);
       };
       const onUp = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onUp);
+        window.removeEventListener('blur', onUp);
         activePointerCleanupRef.current = null;
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
         const state = dragStateRef.current;
         dragStateRef.current = null;
         card.style.transform = '';
@@ -575,6 +595,7 @@ export const DocumentReader = React.memo(function DocumentReader({
       window.addEventListener('pointermove', onMove, { passive: true });
       window.addEventListener('pointerup', onUp, { passive: true });
       window.addEventListener('pointercancel', onUp, { passive: true });
+      window.addEventListener('blur', onUp, { passive: true });
     },
     [explainSize.width],
   );
@@ -884,7 +905,7 @@ export const DocumentReader = React.memo(function DocumentReader({
     if (config.provider === 'gemini') return config.geminiModel;
     if (config.provider === 'deepseek') return config.deepseekModel;
     if (config.provider === 'qwen') return config.qwenModel;
-    if (config.provider === 'bing') return 'edge-bing-free';
+    if (config.provider === 'bing') return 'bing-web-free';
     if (config.provider === 'google') return 'google-gtx-free';
     return config.youdaoDomain;
   }, [config.deepseekModel, config.geminiModel, config.provider, config.qwenModel, config.youdaoDomain]);
@@ -893,7 +914,7 @@ export const DocumentReader = React.memo(function DocumentReader({
     if (config.provider === 'gemini') return config.geminiEndpoint;
     if (config.provider === 'deepseek') return config.deepseekEndpoint;
     if (config.provider === 'qwen') return config.qwenEndpoint;
-    if (config.provider === 'bing') return 'https://api-edge.cognitive.microsofttranslator.com';
+    if (config.provider === 'bing') return 'https://www.bing.com/translator';
     if (config.provider === 'google') return 'https://translate.googleapis.com';
     return config.youdaoEndpoint;
   }, [config.deepseekEndpoint, config.geminiEndpoint, config.provider, config.qwenEndpoint, config.youdaoEndpoint]);
@@ -931,16 +952,17 @@ export const DocumentReader = React.memo(function DocumentReader({
     return list;
   }, [doc]);
 
-  // Fast client-side live search across both Source & Translation paragraphs
+  // Fast deferred client-side live search across both Source & Translation paragraphs (60fps on long PDFs)
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const filteredParagraphs = useMemo(() => {
     if (!doc) return [] as DocParagraph[];
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     if (!q) return doc.paragraphs;
     return doc.paragraphs.filter((p) => {
       if (p.text.toLowerCase().includes(q)) return true;
       return p.sentences.some((s) => (translations[s.id] || '').toLowerCase().includes(q));
     });
-  }, [doc, searchQuery, translations]);
+  }, [doc, deferredSearchQuery, translations]);
 
   // ArrowUp / ArrowDown sentence-by-sentence keyboard stepping when a sentence is active
   useEffect(() => {
@@ -1035,10 +1057,11 @@ export const DocumentReader = React.memo(function DocumentReader({
       batchAbortControllersRef.current.add(controller);
 
       try {
-        // Chunk large paragraphs into groups of up to 12 sentences
-        for (let i = 0; i < missing.length; i += 12) {
+        // Chunk large paragraphs into groups of up to 12 sentences for crisp alignment & fast response
+        const chunkSize = 12;
+        for (let i = 0; i < missing.length; i += chunkSize) {
           if (expectedRunSeq !== docRunSeqRef.current || controller.signal.aborted) return;
-          const chunk = missing.slice(i, i + 12);
+          const chunk = missing.slice(i, i + chunkSize);
           const res = await fetch('/api/translate-batch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1064,8 +1087,9 @@ export const DocumentReader = React.memo(function DocumentReader({
           if (data.fallbackNotice) {
             setAutoFallbackNote(data.fallbackNotice);
           } else if (data.autoFallback) {
+            const actualProvider = (data.fallbackTo || data.provider || 'deepseek') as ProviderId;
             setAutoFallbackNote(
-              `网页预览未配置 ${PROVIDER_LABELS[data.autoFallback as ProviderId] || data.autoFallback} 密钥，已自动使用 Gemini 实时演示（也可直接切换免 Key 的必应/Google 翻译）。`,
+              `网页预览未配置 ${PROVIDER_LABELS[data.autoFallback as ProviderId] || data.autoFallback} 密钥，已自动切换 ${PROVIDER_LABELS[actualProvider] || actualProvider} 实时演示（也可直接切换免 Key 的必应/Google 翻译）。`,
             );
           }
           const incoming = (data.results || {}) as Record<string, string>;
@@ -1073,7 +1097,9 @@ export const DocumentReader = React.memo(function DocumentReader({
             if (expectedRunSeq !== docRunSeqRef.current) return prev;
             const merged = { ...prev, ...incoming };
             translationsRef.current = merged;
-            scheduleSaveCache(cacheKeyForRun, merged);
+            if (!data.fallbackNotice) {
+              scheduleSaveCache(cacheKeyForRun, merged);
+            }
             return merged;
           });
         }
@@ -1164,7 +1190,7 @@ export const DocumentReader = React.memo(function DocumentReader({
 
     rowRefsMap.current.forEach((el) => observer.observe(el));
     return () => observer.disconnect();
-  }, [doc, docCacheKey, paragraphById, translateParagraph]);
+  }, [doc, docCacheKey, filteredParagraphs.length, paragraphById, translateParagraph]);
 
   // "Translate All" worker with concurrency 3
   const handleToggleTranslateAll = useCallback(async () => {
@@ -1427,19 +1453,17 @@ export const DocumentReader = React.memo(function DocumentReader({
   );
 
   const handleBackExplainTrail = useCallback(() => {
-    setExplainTrail((prev) => {
-      if (prev.length === 0) return prev;
-      const target = prev[prev.length - 1];
-      const next = prev.slice(0, -1);
-      window.setTimeout(() => {
-        void runDeepExplain({
-          ...target,
-          x: explainCard.x,
-          y: explainCard.y,
-          keepPosition: true,
-        });
-      }, 0);
-      return next;
+    const prev = explainTrailRef.current;
+    if (prev.length === 0) return;
+    const target = prev[prev.length - 1];
+    const next = prev.slice(0, -1);
+    explainTrailRef.current = next;
+    setExplainTrail(next);
+    void runDeepExplain({
+      ...target,
+      x: explainCard.x,
+      y: explainCard.y,
+      keepPosition: true,
     });
   }, [explainCard.x, explainCard.y, runDeepExplain]);
 
@@ -1538,6 +1562,9 @@ export const DocumentReader = React.memo(function DocumentReader({
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
 
+  // Gentle 2° 3D tilt + spotlight ONLY on decorative empty dropzone; zero tilt once a document is open for reading
+  const dropzoneSpotlight = useSpotlightPointer<HTMLDivElement>({ tiltDeg: 2.0 });
+
   return (
     <section
       id="reader"
@@ -1590,6 +1617,8 @@ export const DocumentReader = React.memo(function DocumentReader({
         {/* Main Bilingual Reader Deck (Embedded OR Floating Movable/Resizable Window) */}
         <div
           ref={readerPanelRef}
+          onPointerMove={!doc ? dropzoneSpotlight.onPointerMove : undefined}
+          onPointerLeave={!doc ? dropzoneSpotlight.onPointerLeave : undefined}
           style={
             floatingMode && doc
               ? {
@@ -1605,9 +1634,12 @@ export const DocumentReader = React.memo(function DocumentReader({
               ? 'crystal-popover fixed z-40 flex flex-col max-w-[calc(100vw-20px)] max-h-[calc(100vh-20px)]'
               : 'crystal-panel relative'
           } rounded-[26px] transition-shadow duration-200 overflow-hidden ${
-            isDragging ? 'ring-2 ring-[#0071e3] dark:ring-[#4ea5ff] scale-[1.005]' : ''
+            isDragging ? 'ring-2 ring-[#0071e3]/70 dark:ring-[#4ea5ff]/70' : ''
           }`}
         >
+          {!doc && <SpotlightOverlay />}
+          <BorderBeamOverlay active={isDragging || parsing} />
+
           {/* Full-deck Drag Overlay */}
           {isDragging && (
             <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-sky-500/12 dark:bg-sky-400/16 backdrop-blur-xl pointer-events-none">
@@ -1799,7 +1831,7 @@ export const DocumentReader = React.memo(function DocumentReader({
               {/* Progress hairline */}
               <div className="h-[2.5px] w-full shrink-0 bg-slate-900/[0.04] dark:bg-white/[0.05] overflow-hidden">
                 <div
-                  className="h-full bg-gradient-to-r from-[#0071e3] via-[#38bdf8] to-[#6366f1] transition-all duration-300"
+                  className="h-full bg-gradient-to-r from-[#0071e3] via-[#38bdf8] to-[#6366f1] transition-[width] duration-300"
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
@@ -1966,19 +1998,28 @@ export const DocumentReader = React.memo(function DocumentReader({
       </div>
 
       {/* Floating Deep-Explain & TTS Card (Movable & Resizable) */}
-      {explainCard.open && (
-        <div
-          ref={explainCardRef}
-          className="crystal-popover fixed z-50 flex flex-col max-w-[calc(100vw-24px)] max-h-[calc(100vh-24px)] rounded-[22px] overflow-hidden"
-          style={{
-            left: `${explainCard.x}px`,
-            top: `${explainCard.y}px`,
-            width: `${explainSize.width}px`,
-            height: explainSize.height ? `${explainSize.height}px` : undefined,
-          }}
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          {/* Card Header (drag handle) */}
+      <AnimatePresence>
+        {explainCard.open && (
+          <motion.div
+            ref={explainCardRef}
+            initial={{ opacity: 0, scale: 0.92, y: 6 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.94, y: 4 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            className="crystal-popover fixed z-50 flex flex-col max-w-[calc(100vw-24px)] max-h-[calc(100vh-24px)] rounded-[22px] overflow-hidden"
+            style={{
+              left: `${explainCard.x}px`,
+              top: `${explainCard.y}px`,
+              width: `${explainSize.width}px`,
+              height: explainSize.height ? `${explainSize.height}px` : undefined,
+              transformOrigin: 'top center',
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            {/* State-driven orbiting border beam strictly while fetching deep explanation */}
+            <BorderBeamOverlay active={explainCard.loading} />
+
+            {/* Card Header (drag handle) */}
           <div
             onPointerDown={handleExplainHeaderPointerDown}
             title="按住拖动精讲窗口位置"
@@ -2235,8 +2276,9 @@ export const DocumentReader = React.memo(function DocumentReader({
             title="拖动调整大小（双击还原默认尺寸）"
             className="absolute right-0 bottom-0 w-3.5 h-3.5 z-20 cursor-nwse-resize"
           />
-        </div>
-      )}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </section>
   );
 });

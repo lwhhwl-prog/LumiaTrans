@@ -5,6 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Lumina 双语文档对照阅读器</title>
   <style>
+    @property --beam-angle {
+      syntax: "<angle>";
+      inherits: false;
+      initial-value: 0deg;
+    }
     :root {
       color-scheme: light dark;
       --bg: #edf2f9;
@@ -211,8 +216,9 @@
     .ws-resize-edge.left { left: 0; }
     .ws-resize-edge.right { right: 0; }
 
-    /* Empty Dropzone */
+    /* Empty Dropzone (decorative non-text surface: localized border spotlight + restrained <=2deg tilt) */
     .dropzone {
+      position: relative;
       padding: 76px 32px;
       text-align: center;
       cursor: pointer;
@@ -220,6 +226,46 @@
       flex-direction: column;
       align-items: center;
       gap: 12px;
+      border-radius: 26px;
+      transform-style: preserve-3d;
+      will-change: transform;
+      transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .dropzone::before,
+    .dropzone::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      opacity: var(--spot-opacity, 0);
+      transition: opacity 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .dropzone::before {
+      background: radial-gradient(
+        340px circle at var(--mx, 50%) var(--my, 50%),
+        rgba(56, 189, 248, 0.08),
+        transparent 62%
+      );
+      z-index: 0;
+    }
+    .dropzone::after {
+      padding: 1.5px;
+      background: radial-gradient(
+        260px circle at var(--mx, 50%) var(--my, 50%),
+        rgba(0, 113, 227, 0.45),
+        rgba(56, 189, 248, 0.22) 38%,
+        transparent 72%
+      );
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+      z-index: 2;
+    }
+    .dropzone > * {
+      position: relative;
+      z-index: 1;
     }
     .drop-icon {
       width: 64px;
@@ -440,8 +486,16 @@
       outline: 0.5px solid var(--border);
       box-shadow: inset 0 1.5px 0 var(--rim-top), var(--shadow);
       overflow: hidden;
+      opacity: 0;
+      transform: translate3d(0, 6px, 0) scale(0.94);
+      transition: opacity 190ms cubic-bezier(0.22, 1, 0.36, 1), transform 250ms cubic-bezier(0.22, 1, 0.36, 1);
     }
-    .explain-card.visible { display: flex; }
+    .explain-card.is-open { display: flex; }
+    .explain-card.visible {
+      display: flex;
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
     .explain-head {
       padding: 12px 14px;
       border-bottom: 1px solid var(--border);
@@ -644,7 +698,21 @@
       flex-shrink: 0;
     }
     .etym-toggle.expanded .etym-caret { transform: rotate(180deg); }
-    .etym-body { display: flex; flex-direction: column; gap: 5px; }
+    .etym-collapse {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      transition: grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .etym-collapse.is-open {
+      grid-template-rows: 1fr;
+      opacity: 1;
+    }
+    .etym-collapse-inner {
+      overflow: hidden;
+      min-height: 0;
+    }
+    .etym-body { display: flex; flex-direction: column; gap: 5px; padding-top: 4px; }
     .etym-formula {
       display: flex;
       flex-wrap: wrap;
@@ -700,6 +768,89 @@
       font-size: 12.2px;
     }
     .ex-zh { color: var(--muted); margin-top: 2px; }
+
+    /* State-driven Orbiting Border Beam (active ONLY on drag/parsing/loading; paused at idle) */
+    .gm-beam-wrap {
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      z-index: 25;
+      opacity: 0;
+      transition: opacity 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .crystal-panel.is-drag > .gm-beam-wrap,
+    .crystal-panel.is-parsing > .gm-beam-wrap,
+    .explain-card.is-loading > .gm-beam-wrap {
+      opacity: 1;
+    }
+    .gm-beam-ring {
+      position: absolute;
+      inset: -1px;
+      border-radius: inherit;
+      padding: 1.5px;
+      background: conic-gradient(
+        from var(--beam-angle),
+        transparent 0deg,
+        transparent 252deg,
+        rgba(56, 189, 248, 0.3) 290deg,
+        rgba(0, 113, 227, 0.92) 326deg,
+        rgba(129, 140, 248, 0.85) 346deg,
+        transparent 360deg
+      );
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+      animation: gmBeamOrbit 2.4s linear infinite;
+      animation-play-state: paused;
+    }
+    .gm-beam-halo {
+      position: absolute;
+      inset: -1px;
+      border-radius: inherit;
+      padding: 2px;
+      background: conic-gradient(
+        from var(--beam-angle),
+        transparent 0deg,
+        transparent 268deg,
+        rgba(56, 189, 248, 0.36) 320deg,
+        rgba(129, 140, 248, 0.32) 346deg,
+        transparent 360deg
+      );
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+      filter: blur(5px);
+      opacity: 0.72;
+      animation: gmBeamOrbit 2.4s linear infinite;
+      animation-play-state: paused;
+    }
+    .crystal-panel.is-drag > .gm-beam-wrap .gm-beam-ring,
+    .crystal-panel.is-drag > .gm-beam-wrap .gm-beam-halo,
+    .crystal-panel.is-parsing > .gm-beam-wrap .gm-beam-ring,
+    .crystal-panel.is-parsing > .gm-beam-wrap .gm-beam-halo,
+    .explain-card.is-loading > .gm-beam-wrap .gm-beam-ring,
+    .explain-card.is-loading > .gm-beam-wrap .gm-beam-halo {
+      animation-play-state: running;
+    }
+    @keyframes gmBeamOrbit {
+      from { --beam-angle: 0deg; }
+      to { --beam-angle: 360deg; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .dropzone,
+      .explain-card,
+      .etym-collapse {
+        transition-duration: 0.01ms !important;
+      }
+      .dropzone { transform: none !important; }
+      .gm-beam-ring,
+      .gm-beam-halo {
+        animation: none !important;
+      }
+    }
   </style>
 </head>
 <body>
@@ -737,6 +888,7 @@
 
   <main id="workspace" class="workspace">
     <div id="crystalPanel" class="crystal-panel">
+      <div class="gm-beam-wrap" aria-hidden="true"><div class="gm-beam-halo"></div><div class="gm-beam-ring"></div></div>
       <div id="wsResizeLeft" class="ws-resize-edge left" title="拖动调整对照区宽度（双击还原）"></div>
       <div id="wsResizeRight" class="ws-resize-edge right" title="拖动调整对照区宽度（双击还原）"></div>
       <div id="statusBanner" class="status-banner"></div>
@@ -789,6 +941,7 @@
 
   <!-- Contextual Deep-Explain & Speech Card (Movable & Resizable) -->
   <div id="explainCard" class="explain-card">
+    <div class="gm-beam-wrap" aria-hidden="true"><div class="gm-beam-halo"></div><div class="gm-beam-ring"></div></div>
     <div id="explainHead" class="explain-head" title="按住拖动窗口位置">
       <div class="explain-word-wrap">
         <button id="explainBackBtn" class="explain-back-btn" type="button" title="返回上一条释义"></button>

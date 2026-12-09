@@ -15,6 +15,11 @@ import {
   segmentMixedBilingualText,
   stitchLinear16WavSegments,
 } from './src/lib/bilingualTts';
+import {
+  DEFAULT_EDGE_VOICE,
+  normalizeEdgeVoice,
+  synthesizeWithEdgeTtsNode,
+} from './src/lib/edgeTts';
 
 const PORT = 3000;
 const EXTENSION_DIR = path.resolve(process.cwd(), 'chrome-extension');
@@ -64,7 +69,14 @@ async function getVendorPreparedZipEntries(): Promise<PreparedZipEntry[]> {
 }
 
 type ServerProvider = 'gemini' | 'deepseek' | 'qwen' | 'youdao' | 'bing' | 'google';
-const ALLOWED_PROVIDERS = new Set<ServerProvider>(['gemini', 'deepseek', 'qwen', 'youdao', 'bing', 'google']);
+const ALLOWED_PROVIDERS = new Set<ServerProvider>([
+  'gemini',
+  'deepseek',
+  'qwen',
+  'youdao',
+  'bing',
+  'google',
+]);
 const SAFE_MODEL_ID_RE = /^[a-zA-Z0-9._:-]{2,80}$/;
 const SAFE_GEMINI_MODEL_RE = /^gemini-[a-zA-Z0-9._:-]{2,64}$/;
 const ALLOWED_TARGET_LANGS = new Set(['zh-CN', 'en-US']);
@@ -73,14 +85,14 @@ const ALLOWED_TRIGGERS = new Set(['icon', 'instant', 'alt']);
 const ALLOWED_THEMES = new Set(['adaptive', 'light', 'dark']);
 const ALLOWED_DEEPSEEK_THINKING = new Set(['disabled', 'low', 'high', 'max']);
 const ALLOWED_QWEN_THINKING = new Set(['disabled', 'enabled']);
-const ALLOWED_TTS_ENGINES = new Set(['google-cloud-tts', 'gemini-tts']);
+const ALLOWED_TTS_ENGINES = new Set(['edge-tts', 'google-cloud-tts', 'gemini-tts']);
 
 const DEFAULT_PROVIDER_ENDPOINTS: Record<ServerProvider, string> = {
   gemini: 'https://generativelanguage.googleapis.com/v1beta',
   deepseek: 'https://api.deepseek.com',
   qwen: 'https://maas.qianwenaiapi.com/compatible-mode/v1',
   youdao: 'https://openapi.youdao.com/api',
-  bing: 'https://api-edge.cognitive.microsofttranslator.com',
+  bing: 'https://www.bing.com/translator',
   google: 'https://translate.googleapis.com',
 };
 
@@ -189,7 +201,7 @@ const OFFICIAL_ENDPOINT_HOSTS: Record<ServerProvider, Set<string>> = {
     'dashscope-intl.aliyuncs.com',
   ]),
   youdao: new Set(['openapi.youdao.com']),
-  bing: new Set(['api-edge.cognitive.microsofttranslator.com', 'edge.microsoft.com']),
+  bing: new Set(['www.bing.com', 'cn.bing.com']),
   google: new Set(['translate.googleapis.com']),
 };
 
@@ -241,7 +253,12 @@ function resolveSafeServerEndpoint(
     };
   }
 
-  if (provider === 'gemini' || provider === 'youdao' || provider === 'bing' || provider === 'google') {
+  if (
+    provider === 'gemini' ||
+    provider === 'youdao' ||
+    provider === 'bing' ||
+    provider === 'google'
+  ) {
     return { ok: true, url: parsed.toString().replace(/\/$/, '') };
   }
 
@@ -350,7 +367,7 @@ async function callYoudaoTranslate(params: {
 const GOOGLE_FREE_TIMEOUT_MS = 4_500;
 const GOOGLE_BATCH_SEP = '\n[[[LMN_SEP_9381]]]\n';
 const BING_WEB_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0';
 
 interface BingWebSession {
   baseOrigin: string;
@@ -359,12 +376,37 @@ interface BingWebSession {
   iid: string;
   key: string;
   token: string;
+  cookieHeader: string;
   expiresAt: number;
   count: number;
 }
 
 let cachedBingSession: BingWebSession | null = null;
 let bingSessionPromise: Promise<BingWebSession> | null = null;
+
+function extractCookieHeaderFromResponse(resp: Response): string {
+  const rawList: string[] = [];
+  const hdrs = resp.headers as Headers & { getSetCookie?: () => string[] };
+  if (typeof hdrs.getSetCookie === 'function') {
+    rawList.push(...hdrs.getSetCookie());
+  } else {
+    const single = resp.headers.get('set-cookie');
+    if (single) {
+      rawList.push(...single.split(/,(?=\s*[A-Za-z0-9_.-]+=)/));
+    }
+  }
+  const map = new Map<string, string>();
+  for (const item of rawList) {
+    const pair = item.split(';')[0]?.trim();
+    if (!pair) continue;
+    const eqIdx = pair.indexOf('=');
+    if (eqIdx <= 0) continue;
+    map.set(pair.slice(0, eqIdx).trim(), pair.slice(eqIdx + 1).trim());
+  }
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
 
 async function fetchBingWebSessionFrom(url: string): Promise<BingWebSession> {
   const resp = await fetchWithTimeout(
@@ -373,7 +415,6 @@ async function fetchBingWebSessionFrom(url: string): Promise<BingWebSession> {
       method: 'GET',
       headers: {
         'User-Agent': BING_WEB_UA,
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
       },
     },
     10_000,
@@ -381,6 +422,7 @@ async function fetchBingWebSessionFrom(url: string): Promise<BingWebSession> {
   if (!resp.ok) {
     throw new Error(`必应翻译页面请求失败 (${resp.status})`);
   }
+  const cookieHeader = extractCookieHeaderFromResponse(resp);
   const finalUrl = resp.url || url;
   const html = await resp.text();
   const igMatch = /IG:"([A-Za-z0-9]+)"/.exec(html);
@@ -398,6 +440,7 @@ async function fetchBingWebSessionFrom(url: string): Promise<BingWebSession> {
     iid: iidMatch?.[1] || 'translator.5028',
     key: apMatch[1],
     token: apMatch[2],
+    cookieHeader,
     expiresAt: Date.now() + Math.max(120_000, durationMs),
     count: 0,
   };
@@ -429,7 +472,7 @@ async function getBingWebSession(forceRefresh = false): Promise<BingWebSession> 
   }
 }
 
-async function callBingTranslate(text: string, targetLang: string): Promise<string> {
+async function callBingWebTranslate(text: string, targetLang: string): Promise<string> {
   const to = targetLang.startsWith('zh') ? 'zh-Hans' : 'en';
 
   const requestOnce = async (forceRefresh: boolean): Promise<{ ok: boolean; status: number; translated?: string; errMsg?: string }> => {
@@ -453,6 +496,7 @@ async function callBingTranslate(text: string, targetLang: string): Promise<stri
           'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
           Referer: session.referer,
           Origin: session.baseOrigin,
+          ...(session.cookieHeader ? { Cookie: session.cookieHeader } : {}),
         },
         body,
       },
@@ -486,6 +530,10 @@ async function callBingTranslate(text: string, targetLang: string): Promise<stri
   return res.translated;
 }
 
+async function callBingTranslate(text: string, targetLang: string): Promise<string> {
+  return callBingWebTranslate(text, targetLang);
+}
+
 async function callBingTranslateBatch(texts: string[], targetLang: string): Promise<string[]> {
   if (texts.length === 0) return [];
   await getBingWebSession(false);
@@ -496,7 +544,7 @@ async function callBingTranslateBatch(texts: string[], targetLang: string): Prom
   const worker = async () => {
     while (cursor < texts.length) {
       const idx = cursor++;
-      out[idx] = await callBingTranslate(texts[idx], targetLang);
+      out[idx] = await callBingWebTranslate(texts[idx], targetLang);
     }
   };
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
@@ -594,7 +642,7 @@ async function callFreeDictionaryExplain(params: {
     }
   } catch {
     usedProvider = 'bing';
-    usedModel = 'edge-bing-free';
+    usedModel = 'bing-web-free';
     translated = await callBingTranslate(params.selectedText, isZh ? 'en-US' : 'zh-CN');
   }
 
@@ -830,7 +878,9 @@ async function fetchDualPhonetics(word: string): Promise<{ phoneticUk: string; p
     if (phoneticUs && !phoneticUk) phoneticUk = phoneticUs;
 
     const result = { phoneticUk, phoneticUs };
-    wordPhoneticCache.set(key, result);
+    if (phoneticUk || phoneticUs) {
+      wordPhoneticCache.set(key, result);
+    }
     return result;
   })();
 
@@ -1290,25 +1340,26 @@ function sanitizeEtymologyPayload(
   };
 }
 
-function pickAvailableServerLlm(requestedProvider: ServerProvider): 'gemini' | 'deepseek' | 'qwen' | null {
-  let provider: 'gemini' | 'deepseek' | 'qwen' | null =
-    requestedProvider === 'youdao' || requestedProvider === 'bing' || requestedProvider === 'google'
-      ? process.env.DEEPSEEK_API_KEY?.trim()
-        ? 'deepseek'
-        : process.env.GEMINI_API_KEY
-          ? 'gemini'
-          : process.env.QWEN_API_KEY?.trim()
-            ? 'qwen'
-            : null
-      : requestedProvider;
-  if (provider === 'deepseek' && !process.env.DEEPSEEK_API_KEY?.trim()) {
-    provider = process.env.GEMINI_API_KEY ? 'gemini' : process.env.QWEN_API_KEY?.trim() ? 'qwen' : null;
-  } else if (provider === 'qwen' && !process.env.QWEN_API_KEY?.trim()) {
-    provider = process.env.GEMINI_API_KEY ? 'gemini' : process.env.DEEPSEEK_API_KEY?.trim() ? 'deepseek' : null;
-  } else if (provider === 'gemini' && !process.env.GEMINI_API_KEY) {
-    provider = process.env.DEEPSEEK_API_KEY?.trim() ? 'deepseek' : process.env.QWEN_API_KEY?.trim() ? 'qwen' : null;
+const SERVER_LLM_PRIORITY = ['deepseek', 'gemini', 'qwen'] as const;
+type ServerLlmProvider = (typeof SERVER_LLM_PRIORITY)[number];
+
+function hasServerLlmKey(provider: ServerLlmProvider): boolean {
+  if (provider === 'deepseek') return Boolean(process.env.DEEPSEEK_API_KEY?.trim());
+  if (provider === 'gemini') return Boolean(process.env.GEMINI_API_KEY?.trim());
+  return Boolean(process.env.QWEN_API_KEY?.trim());
+}
+
+function pickAvailableServerLlm(requestedProvider: ServerProvider): ServerLlmProvider | null {
+  if (
+    (requestedProvider === 'deepseek' || requestedProvider === 'gemini' || requestedProvider === 'qwen') &&
+    hasServerLlmKey(requestedProvider)
+  ) {
+    return requestedProvider;
   }
-  return provider;
+  for (const candidate of SERVER_LLM_PRIORITY) {
+    if (hasServerLlmKey(candidate)) return candidate;
+  }
+  return null;
 }
 
 async function fetchWordEtymology(params: {
@@ -1343,7 +1394,13 @@ async function fetchWordEtymology(params: {
         : llmProvider === 'deepseek'
           ? sanitizeModelId('deepseek', llmProvider === params.requestedProvider ? params.model : undefined, 'deepseek-flash')
           : sanitizeModelId('qwen', llmProvider === params.requestedProvider ? params.model : undefined, 'qwen3.8-flash');
-    const endpointCheck = llmProvider === 'gemini' ? null : resolveSafeServerEndpoint(llmProvider, params.endpoint);
+    const endpointCheck =
+      llmProvider === 'gemini'
+        ? null
+        : resolveSafeServerEndpoint(
+            llmProvider,
+            llmProvider === params.requestedProvider ? params.endpoint : undefined,
+          );
 
     const systemContent = [
       '你是英语词源与词根词缀专家。给定一个英文单词，请用极简 JSON 输出词根词缀拆解与记忆法（严格仅输出 JSON，禁止 Markdown 围栏）：',
@@ -1440,16 +1497,22 @@ async function runLlmRawCompletion(params: {
         } else if (candidate === 'gemini-4-hydrogen') {
           config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
         }
-        const response = await Promise.race([
-          ai.models.generateContent({
-            model: candidate,
-            contents: params.userContent,
-            config,
-          }),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Gemini 请求超时 (503)')), 12_000),
-          ),
-        ]);
+        let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+        let response;
+        try {
+          response = await Promise.race([
+            ai.models.generateContent({
+              model: candidate,
+              contents: params.userContent,
+              config,
+            }),
+            new Promise<never>((_, reject) => {
+              timeoutHandle = setTimeout(() => reject(new Error('Gemini 请求超时 (503)')), 12_000);
+            }),
+          ]);
+        } finally {
+          if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+        }
         const text = (response.text ?? '').trim();
         if (text) return { text, usedModel: candidate };
       } catch (err) {
@@ -1807,11 +1870,50 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
 
-  // Baseline security headers + native gzip compression for large JSON API responses
+  // Lightweight sliding-window rate guard for upstream API routes (generous burst for active readers)
+  const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
+  const RATE_WINDOW_MS = 60_000;
+  const RATE_MAX_REQUESTS = 180;
+  const RATE_LIMITED_PATHS = new Set([
+    '/api/translate',
+    '/api/translate-batch',
+    '/api/explain',
+    '/api/tts',
+    '/api/test-model',
+    '/api/word-insights',
+  ]);
+
+  const checkRateLimit = (ip: string): boolean => {
+    const now = Date.now();
+    if (apiRateBuckets.size > 500) {
+      for (const [k, v] of apiRateBuckets) {
+        if (now >= v.resetAt) apiRateBuckets.delete(k);
+      }
+    }
+    const bucket = apiRateBuckets.get(ip);
+    if (!bucket || now >= bucket.resetAt) {
+      apiRateBuckets.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+      return true;
+    }
+    if (bucket.count >= RATE_MAX_REQUESTS) return false;
+    bucket.count += 1;
+    return true;
+  };
+
+  // Baseline security headers (iframe-safe) + non-blocking async gzip compression for large JSON API responses
   // (explicitly bypasses binary /api/extension/download to keep Content-Encoding: identity)
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+    if (req.method === 'POST' && RATE_LIMITED_PATHS.has(req.path)) {
+      const clientIp = req.ip || req.socket.remoteAddress || 'local';
+      if (!checkRateLimit(clientIp)) {
+        return res.status(429).json({ error: '请求过于频繁，请稍候几秒再试。' });
+      }
+    }
+
     const acceptEncoding = String(req.headers['accept-encoding'] || '');
     const isBinaryZip = req.path === '/api/extension/download' && req.query.encoding !== 'base64';
     if (!isBinaryZip && req.path.startsWith('/api/') && /\bgzip\b/i.test(acceptEncoding)) {
@@ -1822,12 +1924,19 @@ async function startServer() {
         if (jsonBuf.length < 1024) {
           return origJson(body);
         }
-        const gz = zlib.gzipSync(jsonBuf, { level: 6 });
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Vary', 'Accept-Encoding');
-        res.setHeader('Content-Length', String(gz.length));
-        return res.send(gz);
+        zlib.gzip(jsonBuf, { level: 4 }, (err, gz) => {
+          if (res.headersSent) return;
+          if (err) {
+            origJson(body);
+            return;
+          }
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Length', String(gz.length));
+          res.send(gz);
+        });
+        return res;
       }) as typeof res.json;
     }
     next();
@@ -1849,12 +1958,13 @@ async function startServer() {
         process.env.GOOGLE_CLOUD_TTS_SERVICE_ACCOUNT_JSON?.trim() || process.env.GOOGLE_CLOUD_TTS_API_KEY?.trim(),
       ),
       geminiTtsReady: Boolean(process.env.GEMINI_API_KEY),
+      edgeTtsReady: true,
     });
   });
 
   app.post('/api/test-model', async (req, res) => {
     try {
-      const provider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'gemini') as ServerProvider;
+      const provider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'deepseek') as ServerProvider;
       const endpointCheck = resolveSafeServerEndpoint(provider, req.body?.endpoint);
       if (!endpointCheck.ok) {
         return res.status(400).json({ ok: false, error: endpointCheck.error });
@@ -2035,7 +2145,7 @@ async function startServer() {
         return res.json({
           ok: true,
           provider: 'bing',
-          model: 'edge-bing-free',
+          model: 'bing-web-free',
           endpoint: DEFAULT_PROVIDER_ENDPOINTS.bing,
           latencyMs: Date.now() - startedAt,
           sampleOutput,
@@ -2060,7 +2170,7 @@ async function startServer() {
             provider: 'bing',
             fallbackFrom: 'google',
             fallbackNotice: 'Google 暂不可达，已自动切换必应',
-            model: 'edge-bing-free',
+            model: 'bing-web-free',
             endpoint: DEFAULT_PROVIDER_ENDPOINTS.bing,
             latencyMs: Date.now() - startedAt,
             sampleOutput,
@@ -2087,7 +2197,7 @@ async function startServer() {
         return res.status(400).json({ error: '请先划选需要翻译的文字' });
       }
       const text = rawText.slice(0, 4000);
-      const provider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'gemini') as ServerProvider;
+      const provider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'deepseek') as ServerProvider;
       const requestedTarget = ALLOWED_TARGET_LANGS.has(req.body?.targetLang) ? req.body.targetLang : 'zh-CN';
       const style = ALLOWED_STYLES.has(req.body?.style) ? req.body.style : 'natural';
 
@@ -2104,7 +2214,7 @@ async function startServer() {
             : provider === 'qwen'
               ? sanitizeModelId('qwen', req.body?.model, 'qwen3.8-flash')
               : provider === 'bing'
-                ? 'edge-bing-free'
+                ? 'bing-web-free'
                 : provider === 'google'
                   ? 'google-gtx-free'
                   : sanitizeModelId('youdao', req.body?.model, 'general');
@@ -2122,7 +2232,10 @@ async function startServer() {
       }
 
       if (provider === 'gemini' && !process.env.GEMINI_API_KEY) {
-        return res.status(500).json({ error: 'Gemini 服务密钥未就绪，请检查 Settings > Secrets 配置。' });
+        return res.status(424).json({
+          missingEnv: 'GEMINI_API_KEY',
+          error: 'Gemini 服务密钥未就绪，请检查 Settings > Secrets 配置，或切换免 Key 的「必应 / Google」立即体验。',
+        });
       }
       if (provider === 'deepseek' && !process.env.DEEPSEEK_API_KEY?.trim()) {
         return res.status(424).json({
@@ -2304,7 +2417,7 @@ async function startServer() {
             sourceLang,
             targetLang: resolvedTarget,
             provider: 'bing',
-            model: 'edge-bing-free',
+            model: 'bing-web-free',
           };
           translateCache.set(translateCacheKey, payload);
           return payload;
@@ -2330,7 +2443,7 @@ async function startServer() {
               sourceLang,
               targetLang: resolvedTarget,
               provider: 'bing',
-              model: 'edge-bing-free',
+              model: 'bing-web-free',
               fallbackFrom: 'google',
               fallbackNotice: 'Google 暂不可达，已自动切换必应',
             };
@@ -2397,34 +2510,32 @@ async function startServer() {
         return res.status(400).json({ error: '缺少待翻译句子列表' });
       }
 
-      const requestedProvider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'gemini') as ServerProvider;
+      const requestedProvider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'deepseek') as ServerProvider;
       const requestedTarget = ALLOWED_TARGET_LANGS.has(req.body?.targetLang) ? req.body.targetLang : 'zh-CN';
       const style = ALLOWED_STYLES.has(req.body?.style) ? req.body.style : 'natural';
       const startedAt = Date.now();
 
-      // Auto-fallback to Gemini in web preview if chosen provider key is missing in env
+      // Auto-fallback strictly in deepseek -> gemini -> qwen order if chosen provider key is missing in env
       let provider: ServerProvider = requestedProvider;
-      if (provider === 'deepseek' && !process.env.DEEPSEEK_API_KEY?.trim() && process.env.GEMINI_API_KEY) {
-        provider = 'gemini';
-      } else if (provider === 'qwen' && !process.env.QWEN_API_KEY?.trim() && process.env.GEMINI_API_KEY) {
-        provider = 'gemini';
-      } else if (
-        provider === 'youdao' &&
-        (!process.env.YOUDAO_APP_KEY?.trim() || !process.env.YOUDAO_APP_SECRET?.trim()) &&
-        process.env.GEMINI_API_KEY
-      ) {
-        provider = 'gemini';
+      const requestedMissingKey =
+        (provider === 'deepseek' && !process.env.DEEPSEEK_API_KEY?.trim()) ||
+        (provider === 'gemini' && !process.env.GEMINI_API_KEY?.trim()) ||
+        (provider === 'qwen' && !process.env.QWEN_API_KEY?.trim()) ||
+        (provider === 'youdao' && (!process.env.YOUDAO_APP_KEY?.trim() || !process.env.YOUDAO_APP_SECRET?.trim()));
+      if (requestedMissingKey) {
+        const fallbackLlm = pickAvailableServerLlm(requestedProvider);
+        if (fallbackLlm) provider = fallbackLlm;
       }
 
       const sanitizedModel =
         provider === 'gemini'
           ? sanitizeModelId('gemini', provider === requestedProvider ? req.body?.model : undefined, 'gemini-3.1-flash-lite')
           : provider === 'deepseek'
-            ? sanitizeModelId('deepseek', req.body?.model, 'deepseek-flash')
+            ? sanitizeModelId('deepseek', provider === requestedProvider ? req.body?.model : undefined, 'deepseek-flash')
             : provider === 'qwen'
-              ? sanitizeModelId('qwen', req.body?.model, 'qwen3.8-flash')
+              ? sanitizeModelId('qwen', provider === requestedProvider ? req.body?.model : undefined, 'qwen3.8-flash')
               : provider === 'bing'
-                ? 'edge-bing-free'
+                ? 'bing-web-free'
                 : provider === 'google'
                   ? 'google-gtx-free'
                   : sanitizeModelId('youdao', req.body?.model, 'general');
@@ -2457,7 +2568,10 @@ async function startServer() {
       const endpointCheck =
         provider === 'gemini' || provider === 'bing' || provider === 'google'
           ? null
-          : resolveSafeServerEndpoint(provider, req.body?.endpoint);
+          : resolveSafeServerEndpoint(
+              provider,
+              provider === requestedProvider ? req.body?.endpoint : undefined,
+            );
       if (endpointCheck && !endpointCheck.ok) {
         return res.status(400).json({ error: endpointCheck.error });
       }
@@ -2483,13 +2597,13 @@ async function startServer() {
         uncached.forEach((item, idx) => {
           const t = translatedList[idx] || item.text;
           results[item.id] = t;
-          const key = `bing|edge-bing-free||${requestedTarget}|${style}|${item.text}`;
+          const key = `bing|bing-web-free||${requestedTarget}|${style}|${item.text}`;
           translateCache.set(key, {
             translatedText: t,
             sourceLang: detectLanguageCode(item.text),
             targetLang: requestedTarget,
             provider: 'bing',
-            model: 'edge-bing-free',
+            model: 'bing-web-free',
           });
         });
       } else if (provider === 'google') {
@@ -2516,7 +2630,7 @@ async function startServer() {
             requestedTarget,
           );
           provider = 'bing';
-          usedModel = 'edge-bing-free';
+          usedModel = 'bing-web-free';
           batchFallbackNotice = 'Google 暂不可达，已自动切换必应';
           uncached.forEach((item, idx) => {
             results[item.id] = translatedList[idx] || item.text;
@@ -2528,8 +2642,13 @@ async function startServer() {
         if (!appKey || !appSecret) {
           return res.status(424).json({ missingEnv: 'YOUDAO_APP_KEY', error: '当前网页预览未配置有道翻译密钥。' });
         }
-        const batchOut = await Promise.all(
-          uncached.map(async (item) => {
+        const batchOut: Array<{ id: string; text: string; t: string }> = new Array(uncached.length);
+        const concurrency = Math.min(4, uncached.length);
+        let ydCursor = 0;
+        const ydWorker = async () => {
+          while (ydCursor < uncached.length) {
+            const idx = ydCursor++;
+            const item = uncached[idx];
             const srcLang = detectLanguageCode(item.text);
             const t = await callYoudaoTranslate({
               text: item.text,
@@ -2540,9 +2659,10 @@ async function startServer() {
               appKey,
               appSecret,
             });
-            return { id: item.id, text: item.text, t };
-          }),
-        );
+            batchOut[idx] = { id: item.id, text: item.text, t };
+          }
+        };
+        await Promise.all(Array.from({ length: concurrency }, () => ydWorker()));
         for (const row of batchOut) {
           results[row.id] = row.t;
           const key = `${provider}|${sanitizedModel}|${thinkingTag}|${requestedTarget}|${style}|${row.text}`;
@@ -2586,7 +2706,8 @@ async function startServer() {
           });
         }
 
-        // Fill any missing items cleanly
+        // Fill matched items immediately and recover any missing items with bounded concurrency (3) + caching
+        const omittedItems: Array<{ id: string; text: string }> = [];
         for (const item of uncached) {
           const t = mapped.get(item.id);
           if (t) {
@@ -2600,19 +2721,41 @@ async function startServer() {
               model: usedModel,
             });
           } else {
-            // Single fallback if model omitted an id
-            const singleComp = await runLlmRawCompletion({
-              provider,
-              model: sanitizedModel,
-              endpointUrl: endpointCheck?.url || '',
-              systemContent: buildSystemInstruction(requestedTarget, style),
-              userContent: item.text,
-              deepseekThinking,
-              qwenThinking,
-              targetLang: requestedTarget,
-            });
-            results[item.id] = singleComp.text || item.text;
+            omittedItems.push(item);
           }
+        }
+        if (omittedItems.length > 0) {
+          const llmProvider = provider;
+          let missCursor = 0;
+          const missConcurrency = Math.min(3, omittedItems.length);
+          const missWorker = async () => {
+            while (missCursor < omittedItems.length) {
+              const item = omittedItems[missCursor++];
+              const singleComp = await runLlmRawCompletion({
+                provider: llmProvider,
+                model: sanitizedModel,
+                endpointUrl: endpointCheck?.url || '',
+                systemContent: buildSystemInstruction(requestedTarget, style),
+                userContent: item.text,
+                deepseekThinking,
+                qwenThinking,
+                targetLang: requestedTarget,
+              });
+              const tr = singleComp.text || item.text;
+              results[item.id] = tr;
+              if (singleComp.text) {
+                const key = `${provider}|${sanitizedModel}|${thinkingTag}|${requestedTarget}|${style}|${item.text}`;
+                translateCache.set(key, {
+                  translatedText: tr,
+                  sourceLang: detectLanguageCode(item.text),
+                  targetLang: requestedTarget,
+                  provider,
+                  model: singleComp.usedModel || usedModel,
+                });
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: missConcurrency }, () => missWorker()));
         }
       }
 
@@ -2623,6 +2766,7 @@ async function startServer() {
         elapsedMs: Date.now() - startedAt,
         cachedCount: items.length - uncached.length,
         autoFallback: provider !== requestedProvider ? requestedProvider : undefined,
+        fallbackTo: provider !== requestedProvider ? provider : undefined,
         fallbackNotice: batchFallbackNotice,
       });
     } catch (error) {
@@ -2656,6 +2800,8 @@ async function startServer() {
       const etymologyEligible = isWordEtymologyEligibleServer(lookupWord);
       const key = lookupWord.toLowerCase();
 
+      const wasPhoneticCached = Boolean(wordPhoneticCache.get(key));
+
       // Always fetch free UK/US dual phonetics (0 AI tokens).
       // STRICT ZERO-TOKEN GUARD: Only invoke AI etymology when includeEtymology === true!
       const [phonetics, etymology] = await Promise.all([
@@ -2676,7 +2822,7 @@ async function startServer() {
         phoneticUs: phonetics.phoneticUs,
         etymology,
         etymologyEligible,
-        cached: Boolean(wordPhoneticCache.get(key)),
+        cached: wasPhoneticCached,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : '词源与音标获取失败';
@@ -2697,25 +2843,9 @@ async function startServer() {
       const includeEtymology = req.body?.includeEtymology === true;
       const standaloneWord = req.body?.standaloneWord === true;
 
-      const requestedProvider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'gemini') as ServerProvider;
-      // Contextual deep explanation prefers an LLM; if NMT (youdao/bing/google) or unconfigured key, use available LLM or zero-key free dictionary
-      let provider: 'gemini' | 'deepseek' | 'qwen' | null =
-        requestedProvider === 'youdao' || requestedProvider === 'bing' || requestedProvider === 'google'
-          ? process.env.GEMINI_API_KEY
-            ? 'gemini'
-            : process.env.DEEPSEEK_API_KEY?.trim()
-              ? 'deepseek'
-              : process.env.QWEN_API_KEY?.trim()
-                ? 'qwen'
-                : null
-          : requestedProvider;
-      if (provider === 'deepseek' && !process.env.DEEPSEEK_API_KEY?.trim()) {
-        provider = process.env.GEMINI_API_KEY ? 'gemini' : process.env.QWEN_API_KEY?.trim() ? 'qwen' : null;
-      } else if (provider === 'qwen' && !process.env.QWEN_API_KEY?.trim()) {
-        provider = process.env.GEMINI_API_KEY ? 'gemini' : process.env.DEEPSEEK_API_KEY?.trim() ? 'deepseek' : null;
-      } else if (provider === 'gemini' && !process.env.GEMINI_API_KEY) {
-        provider = process.env.DEEPSEEK_API_KEY?.trim() ? 'deepseek' : process.env.QWEN_API_KEY?.trim() ? 'qwen' : null;
-      }
+      const requestedProvider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'deepseek') as ServerProvider;
+      // Contextual deep explanation prefers an LLM strictly in deepseek -> gemini -> qwen priority order
+      const provider = pickAvailableServerLlm(requestedProvider);
 
       if (!provider) {
         const freeResult = await callFreeDictionaryExplain({ selectedText, side, pairedSentenceText });
@@ -2746,8 +2876,8 @@ async function startServer() {
         provider === 'gemini'
           ? sanitizeModelId('gemini', provider === requestedProvider ? req.body?.model : undefined, 'gemini-3.1-flash-lite')
           : provider === 'deepseek'
-            ? sanitizeModelId('deepseek', req.body?.model, 'deepseek-flash')
-            : sanitizeModelId('qwen', req.body?.model, 'qwen3.8-flash');
+            ? sanitizeModelId('deepseek', provider === requestedProvider ? req.body?.model : undefined, 'deepseek-flash')
+            : sanitizeModelId('qwen', provider === requestedProvider ? req.body?.model : undefined, 'qwen3.8-flash');
       const deepseekThinking = sanitizeDeepSeekThinking(req.body?.deepseekThinking);
       const qwenThinking = sanitizeQwenThinking(req.body?.qwenThinking);
 
@@ -2763,7 +2893,13 @@ async function startServer() {
         return res.json({ ...result, cached: true });
       }
 
-      const endpointCheck = provider === 'gemini' ? null : resolveSafeServerEndpoint(provider, req.body?.endpoint);
+      const endpointCheck =
+        provider === 'gemini'
+          ? null
+          : resolveSafeServerEndpoint(
+              provider,
+              provider === requestedProvider ? req.body?.endpoint : undefined,
+            );
       if (endpointCheck && !endpointCheck.ok) {
         return res.status(400).json({ error: endpointCheck.error });
       }
@@ -2956,8 +3092,9 @@ async function startServer() {
         req.body?.lang === 'en-GB' ? 'en-GB' : req.body?.lang === 'en-US' ? 'en-US' : '';
       const effectiveEnglishAccent: 'en-US' | 'en-GB' = requestedAccent || defaultEnglishAccent;
       const ttsEngine = ALLOWED_TTS_ENGINES.has(String(req.body?.ttsEngine))
-        ? (String(req.body.ttsEngine) as 'google-cloud-tts' | 'gemini-tts')
-        : 'google-cloud-tts';
+        ? (String(req.body.ttsEngine) as 'edge-tts' | 'google-cloud-tts' | 'gemini-tts')
+        : 'edge-tts';
+      const edgeVoice = normalizeEdgeVoice(req.body?.edgeVoice);
       const geminiTtsModel = sanitizeModelId('gemini', req.body?.geminiTtsModel, 'gemini-3.8-flash-lite-tts').replace(
         /:medium$/,
         '',
@@ -2969,7 +3106,10 @@ async function startServer() {
       );
       const speakingRate = Math.min(1.5, Math.max(0.7, Number(req.body?.speakingRate) || 1.0));
 
-      const cacheKey = `${ttsEngine}|${ttsEngine === 'gemini-tts' ? geminiTtsModel : 'chirp3'}|${voicePair.persona}|${effectiveEnglishAccent}|${speakingRate}|${ttsStylePrompt}|${normalizedText}`;
+      const cacheKey =
+        ttsEngine === 'edge-tts'
+          ? `edge-tts|${edgeVoice}|${requestedAccent}|${defaultEnglishAccent}|${speakingRate}|${normalizedText}`
+          : `${ttsEngine}|${ttsEngine === 'gemini-tts' ? geminiTtsModel : 'chirp3'}|${voicePair.persona}|${effectiveEnglishAccent}|${speakingRate}|${ttsStylePrompt}|${normalizedText}`;
       const cached = ttsCache.get(cacheKey);
       if (cached) {
         return res.json({ ...cached, cached: true });
@@ -3005,6 +3145,25 @@ async function startServer() {
       }
 
       const task = (async (): Promise<CachedTtsPayload> => {
+        if (ttsEngine === 'edge-tts') {
+          const synthesized = await synthesizeWithEdgeTtsNode({
+            text: normalizedText,
+            edgeVoice,
+            explicitAccent: requestedAccent,
+            defaultEnglishAccent,
+            speakingRate,
+          });
+          const payload: CachedTtsPayload = {
+            audioContent: synthesized.audioBase64,
+            mimeType: synthesized.mimeType,
+            engine: 'edge-tts',
+            model: synthesized.voiceId,
+            voiceName: `微软神经语音 · ${synthesized.voiceLabel}`,
+          };
+          ttsCache.set(cacheKey, payload);
+          return payload;
+        }
+
         if (ttsEngine === 'google-cloud-tts' && (saJsonEnv || cloudKey)) {
           let gcpEndpoint = 'https://texttospeech.googleapis.com/v1/text:synthesize';
           const gcpHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -3194,6 +3353,14 @@ async function startServer() {
             '网页预览免费语音额度（10次/日）已用完，已自动切换为浏览器本地语音。导出 Chrome 插件后填入自己的 Gemini 或 Google Cloud TTS 密钥即可无限制朗读。',
         });
       }
+      if (String(req.body?.ttsEngine || 'edge-tts') === 'edge-tts') {
+        return res.json({
+          fallbackToBrowserSpeech: true,
+          engine: 'system-tts',
+          voiceName: '系统自带语音',
+          reason: '微软免费语音暂时不可用，已自动降级为系统自带语音',
+        });
+      }
       return res.status(500).json({
         fallbackToBrowserSpeech: true,
         error: '云端语音合成暂时不可用，已切换为浏览器本地语音。',
@@ -3201,16 +3368,44 @@ async function startServer() {
     }
   });
 
-  app.get('/api/extension/files', async (_req, res) => {
+  // Pre-serialized + pre-gzipped /api/extension/files cache (keyed by mtime signature -> <0.5ms responses)
+  let cachedFilesResponse: { sig: string; etag: string; raw: Buffer; gz: Buffer } | null = null;
+
+  app.get('/api/extension/files', async (req, res) => {
     try {
       const files = await Promise.all(
         ALLOWED_EXTENSION_FILES.map(async (name) => {
           const f = await readExtensionFileCached(name);
-          return { name: f.name, content: f.content, size: f.size };
+          const entryMeta = extensionFileCache.get(name);
+          return { name: f.name, content: f.content, size: f.size, mtimeMs: entryMeta?.mtimeMs || 0 };
         }),
       );
+      const sig = files.map((f) => `${f.name}:${f.mtimeMs}`).join('|');
+      if (!cachedFilesResponse || cachedFilesResponse.sig !== sig) {
+        const payload = { files: files.map(({ name, content, size }) => ({ name, content, size })) };
+        const raw = Buffer.from(JSON.stringify(payload), 'utf-8');
+        const gz = await new Promise<Buffer>((resolve, reject) => {
+          zlib.gzip(raw, { level: 4 }, (err, buf) => (err ? reject(err) : resolve(buf)));
+        });
+        const etag = `"lumina-files-${crypto.createHash('sha1').update(sig).digest('hex').slice(0, 12)}"`;
+        cachedFilesResponse = { sig, etag, raw, gz };
+      }
+
       res.setHeader('Cache-Control', 'no-cache');
-      res.json({ files });
+      res.setHeader('ETag', cachedFilesResponse.etag);
+      res.setHeader('Vary', 'Accept-Encoding');
+      if (req.headers['if-none-match'] === cachedFilesResponse.etag) {
+        return res.status(304).end();
+      }
+      const wantsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      if (wantsGzip) {
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Content-Length', String(cachedFilesResponse.gz.length));
+        return res.status(200).send(cachedFilesResponse.gz);
+      }
+      res.setHeader('Content-Length', String(cachedFilesResponse.raw.length));
+      return res.status(200).send(cachedFilesResponse.raw);
     } catch (error) {
       const message = error instanceof Error ? error.message : '读取扩展源码失败';
       res.status(500).json({ error: message });
@@ -3227,8 +3422,9 @@ async function startServer() {
     const qwenThinking = sanitizeQwenThinking(body.qwenThinking);
     const speakingRate = Math.min(1.4, Math.max(0.75, Number(body.speakingRate) || 1.0));
     const voicePersona = normalizeVoicePersona(body.voicePersona || body.voiceZh || body.voiceEn, 'Kore');
+    const edgeVoice = normalizeEdgeVoice(body.edgeVoice || DEFAULT_EDGE_VOICE);
     const englishAccent: 'en-US' | 'en-GB' = body.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
-    const ttsEngine = ALLOWED_TTS_ENGINES.has(String(body.ttsEngine)) ? String(body.ttsEngine) : 'google-cloud-tts';
+    const ttsEngine = ALLOWED_TTS_ENGINES.has(String(body.ttsEngine)) ? String(body.ttsEngine) : 'edge-tts';
     const geminiTtsModel = sanitizeModelId('gemini', body.geminiTtsModel, 'gemini-3.8-flash-lite-tts').replace(
       /:medium$/,
       '',
@@ -3259,7 +3455,7 @@ async function startServer() {
             deepseek: sanitizeModelId('deepseek', body.deepseekModel, 'deepseek-flash'),
             qwen: sanitizeModelId('qwen', body.qwenModel, 'qwen3.8-flash'),
             youdao: sanitizeModelId('youdao', body.youdaoDomain, 'general'),
-            bing: 'edge-free',
+            bing: 'bing-web-free',
             google: 'gtx-free',
           },
           endpoints: {
@@ -3267,7 +3463,7 @@ async function startServer() {
             deepseek: sanitizeExportHttpsUrl(body.deepseekEndpoint, DEFAULT_PROVIDER_ENDPOINTS.deepseek),
             qwen: sanitizeExportHttpsUrl(body.qwenEndpoint, DEFAULT_PROVIDER_ENDPOINTS.qwen),
             youdao: sanitizeExportHttpsUrl(body.youdaoEndpoint, DEFAULT_PROVIDER_ENDPOINTS.youdao),
-            bing: 'https://www.bing.com/ttranslatev3',
+            bing: 'https://www.bing.com/translator',
             google: 'https://translate.googleapis.com/translate_a/single',
             geminiTts: sanitizeExportHttpsUrl(body.geminiTtsEndpoint, DEFAULT_PROVIDER_ENDPOINTS.gemini),
           },
@@ -3284,6 +3480,8 @@ async function startServer() {
           tts: {
             enabled: true,
             engine: ttsEngine,
+            defaultMigratedToEdge: true,
+            edgeVoice,
             authMode: 'service_account',
             geminiTtsModel,
             ttsStylePrompt,

@@ -5,6 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Lumina 划词翻译</title>
   <style>
+    @property --beam-angle {
+      syntax: "<angle>";
+      inherits: false;
+      initial-value: 0deg;
+    }
     :root {
       color-scheme: light dark;
       --bg: #edf2f9;
@@ -211,7 +216,14 @@
       border-top: 1px solid var(--border);
       padding-top: 12px;
     }
-    .result-box.visible { display: flex; }
+    .result-box.visible {
+      display: flex;
+      animation: luminaReveal 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    @keyframes luminaReveal {
+      from { opacity: 0; transform: translate3d(0, 5px, 0); }
+      to { opacity: 1; transform: translate3d(0, 0, 0); }
+    }
     .result-row {
       display: flex;
       align-items: flex-start;
@@ -247,6 +259,7 @@
       .status { color: #f87171; }
     }
     .doc-dropzone {
+      position: relative;
       border: 1.5px dashed var(--border);
       background: var(--input-bg);
       border-radius: 14px;
@@ -287,10 +300,57 @@
       white-space: nowrap;
       flex-shrink: 0;
     }
+    .gm-beam-wrap {
+      position: absolute !important;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      z-index: 4 !important;
+      opacity: 0;
+      transition: opacity 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .panel.is-loading > .gm-beam-wrap,
+    .doc-dropzone.is-drag > .gm-beam-wrap {
+      opacity: 1;
+    }
+    .gm-beam-ring {
+      position: absolute;
+      inset: -1px;
+      border-radius: inherit;
+      padding: 1.5px;
+      background: conic-gradient(
+        from var(--beam-angle),
+        transparent 0deg,
+        transparent 256deg,
+        rgba(56, 189, 248, 0.32) 292deg,
+        rgba(0, 113, 227, 0.92) 326deg,
+        rgba(129, 140, 248, 0.84) 346deg,
+        transparent 360deg
+      );
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+      animation: gmBeamOrbit 2.4s linear infinite;
+      animation-play-state: paused;
+    }
+    .panel.is-loading > .gm-beam-wrap .gm-beam-ring,
+    .doc-dropzone.is-drag > .gm-beam-wrap .gm-beam-ring {
+      animation-play-state: running;
+    }
+    @keyframes gmBeamOrbit {
+      from { --beam-angle: 0deg; }
+      to { --beam-angle: 360deg; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .result-box.visible { animation: none !important; }
+      .gm-beam-ring { animation: none !important; }
+    }
   </style>
 </head>
 <body>
-  <div class="panel">
+  <div id="popupPanel" class="panel">
+    <div class="gm-beam-wrap" aria-hidden="true"><div class="gm-beam-ring"></div></div>
     <div class="top">
       <span class="brand">Lumina <span style="font-size:11px;font-weight:500;color:var(--muted);margin-left:3px;font-variant-numeric:tabular-nums;">v1.5.0</span></span>
       <div class="top-actions">
@@ -317,6 +377,7 @@
 
     <!-- PDF / Word / TXT Drag & Drop Bilingual Reader Launcher -->
     <div id="docDropzone" class="doc-dropzone" title="拖拽或点击导入 PDF / Word (.docx) / TXT 开启双语对照新页面">
+      <div class="gm-beam-wrap" aria-hidden="true"><div class="gm-beam-ring"></div></div>
       <div class="doc-drop-text">
         <span class="doc-drop-title">拖入 PDF / Word / TXT 双语对照</span>
         <span class="doc-drop-sub">自动弹出左原文 · 右译文对照与精讲页</span>

@@ -19,13 +19,23 @@ try {
 
 function mergeSettings(raw = {}) {
   const base = globalThis.LUMINA_DEFAULTS;
+  const rawTts = raw.tts || {};
+  const validRawEngine =
+    rawTts.engine === 'edge-tts' || rawTts.engine === 'gemini-tts' || rawTts.engine === 'google-cloud-tts'
+      ? rawTts.engine
+      : base.tts.engine;
   return {
     ...base,
     ...raw,
     models: { ...base.models, ...(raw.models || {}) },
     endpoints: { ...base.endpoints, ...(raw.endpoints || {}) },
     apiKeys: { ...base.apiKeys, ...(raw.apiKeys || {}) },
-    tts: { ...base.tts, ...(raw.tts || {}) }
+    tts: {
+      ...base.tts,
+      ...rawTts,
+      engine: rawTts.defaultMigratedToEdge ? validRawEngine : 'edge-tts',
+      defaultMigratedToEdge: true
+    }
   };
 }
 
@@ -59,10 +69,15 @@ function bindPresetAndManual(selectId, inputId) {
 function updateTtsVoiceBindingHint() {
   const bindingEl = $('ttsVoiceBindingHint');
   if (!bindingEl) return;
-  const persona = $('voicePersona')?.value || 'Kore';
+  const engine = $('ttsEngine')?.value || 'edge-tts';
   const accent = $('englishAccent')?.value === 'en-GB' ? 'en-GB' : 'en-US';
-  const isGeminiTts = $('ttsEngine')?.value === 'gemini-tts';
-  if (isGeminiTts) {
+  if (engine === 'edge-tts') {
+    const edgeVoice = $('edgeVoice')?.value || 'en-US-AvaMultilingualNeural';
+    bindingEl.textContent = `微软神经语音（免 Key）：${edgeVoice} · 默认英语口音：${accent === 'en-GB' ? '英音 en-GB' : '美音 en-US'}`;
+    return;
+  }
+  const persona = $('voicePersona')?.value || 'Kore';
+  if (engine === 'gemini-tts') {
     const model = $('geminiTtsModel')?.value.trim() || 'gemini-3.8-flash-lite-tts';
     bindingEl.textContent = `当前声线：${model} · ${persona}（默认英语口音：${accent === 'en-GB' ? '英音 en-GB' : '美音 en-US'}）`;
   } else {
@@ -71,14 +86,21 @@ function updateTtsVoiceBindingHint() {
 }
 
 function updateTtsEngineUI() {
-  const isGeminiTts = $('ttsEngine').value === 'gemini-tts';
-  $('gcpTtsFields').style.display = isGeminiTts ? 'none' : 'flex';
-  $('geminiTtsFields').style.display = isGeminiTts ? 'flex' : 'none';
+  const engine = $('ttsEngine').value || 'edge-tts';
+  const isEdgeTts = engine === 'edge-tts';
+  const isGeminiTts = engine === 'gemini-tts';
+  if ($('edgeTtsFields')) $('edgeTtsFields').style.display = isEdgeTts ? 'flex' : 'none';
+  if ($('gcpTtsFields')) $('gcpTtsFields').style.display = (!isEdgeTts && !isGeminiTts) ? 'flex' : 'none';
+  if ($('geminiTtsFields')) $('geminiTtsFields').style.display = isGeminiTts ? 'flex' : 'none';
+  if ($('edgeVoiceField')) $('edgeVoiceField').style.display = isEdgeTts ? 'flex' : 'none';
+  if ($('voicePersonaField')) $('voicePersonaField').style.display = isEdgeTts ? 'none' : 'flex';
   const hint = $('ttsEngineHint');
   if (hint) {
-    hint.textContent = isGeminiTts
-      ? 'Gemini-TTS 原生端到端多语合成：单次请求直出中文、美音、英音及中英混读音频；留空专用密钥时自动复用上方 Gemini API Key，自动兼容 Gemini 3.8 WAV 与 Gemini 2.5 PCM 音频流。'
-      : '三语同声线混读：同一音色无缝覆盖中文（cmn-CN）、美音（en-US）与英音（en-GB）；划词点击音标可直切美音/英音，中英混排自动并发合成同声线 Chirp 3: HD 音频并在本地自然拼接。';
+    hint.textContent = isEdgeTts
+      ? '微软免费神经语音（免 Key）：采用 24kHz Edge Neural 神经网络语音，Ava / Andrew 支持单声线中英自然混读；点击音标可即时切换美音/英音，弱网异常时自动降级为系统自带语音。'
+      : isGeminiTts
+        ? 'Gemini-TTS 原生端到端多语合成：单次请求直出中文、美音、英音及中英混读音频；留空专用密钥时自动复用上方 Gemini API Key，自动兼容 Gemini 3.8 WAV 与 Gemini 2.5 PCM 音频流。'
+        : '三语同声线混读：同一音色无缝覆盖中文（cmn-CN）、美音（en-US）与英音（en-GB）；划词点击音标可直切美音/英音，中英混排自动并发合成同声线 Chirp 3: HD 音频并在本地自然拼接。';
   }
   updateTtsVoiceBindingHint();
 }
@@ -148,13 +170,135 @@ function setVoicePersonaValue(persona) {
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && wrap.classList.contains('open')) {
+    if (!wrap.classList.contains('open')) return;
+    if (e.key === 'Escape') {
       setOpen(false);
       trigger.focus();
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      const opts = Array.from(menu.querySelectorAll('.voice-option'));
+      if (!opts.length) return;
+      const curIdx = Math.max(0, opts.findIndex((b) => b.classList.contains('active')));
+      const nextIdx =
+        e.key === 'Home'
+          ? 0
+          : e.key === 'End'
+            ? opts.length - 1
+            : e.key === 'ArrowDown'
+              ? (curIdx + 1) % opts.length
+              : (curIdx - 1 + opts.length) % opts.length;
+      const nextBtn = opts[nextIdx];
+      if (nextBtn) {
+        setVoicePersonaValue(nextBtn.getAttribute('data-voice') || 'Kore');
+        nextBtn.scrollIntoView({ block: 'nearest' });
+      }
     }
   });
 
   setVoicePersonaValue($('voicePersona')?.value || 'Kore');
+})();
+
+const VALID_EDGE_VOICES = new Set([
+  'en-US-AvaMultilingualNeural',
+  'zh-CN-XiaoxiaoNeural',
+  'en-GB-SoniaNeural',
+  'en-US-AndrewMultilingualNeural',
+  'zh-CN-YunxiNeural',
+  'en-GB-RyanNeural'
+]);
+
+function setEdgeVoiceValue(voiceId) {
+  const val = VALID_EDGE_VOICES.has(voiceId) ? voiceId : 'en-US-AvaMultilingualNeural';
+  const hiddenInput = $('edgeVoice');
+  if (hiddenInput) hiddenInput.value = val;
+
+  const displayEl = $('edgeVoiceDisplay');
+  const menuEl = $('edgeVoiceMenu');
+  if (menuEl) {
+    menuEl.querySelectorAll('.voice-option').forEach((btn) => {
+      const isMatch = btn.getAttribute('data-edge-voice') === val;
+      btn.classList.toggle('active', isMatch);
+      btn.setAttribute('aria-selected', isMatch ? 'true' : 'false');
+      if (isMatch && displayEl) {
+        const lbl = btn.getAttribute('data-label') || val;
+        const note = btn.getAttribute('data-note') || '';
+        displayEl.textContent = note ? `${lbl} — ${note}` : lbl;
+      }
+    });
+  }
+  updateTtsVoiceBindingHint();
+}
+
+(function initEdgeVoiceMenu() {
+  const wrap = $('edgeVoiceSelect');
+  const trigger = $('edgeVoiceTrigger');
+  const menu = $('edgeVoiceMenu');
+  if (!wrap || !trigger || !menu) return;
+
+  const setOpen = (open) => {
+    if (open) {
+      const rect = trigger.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const spaceAbove = rect.top;
+      wrap.classList.toggle('flip-up', spaceBelow < 260 && spaceAbove > spaceBelow);
+    } else {
+      wrap.classList.remove('flip-up');
+    }
+    wrap.classList.toggle('open', open);
+    trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) {
+      const activeOpt = menu.querySelector('.voice-option.active');
+      if (activeOpt) activeOpt.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
+  trigger.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setOpen(!wrap.classList.contains('open'));
+  });
+
+  menu.querySelectorAll('.voice-option').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setEdgeVoiceValue(btn.getAttribute('data-edge-voice') || 'en-US-AvaMultilingualNeural');
+      setOpen(false);
+    });
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!wrap.contains(e.target)) setOpen(false);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (!wrap.classList.contains('open')) return;
+    if (e.key === 'Escape') {
+      setOpen(false);
+      trigger.focus();
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      const opts = Array.from(menu.querySelectorAll('.voice-option'));
+      if (!opts.length) return;
+      const curIdx = Math.max(0, opts.findIndex((b) => b.classList.contains('active')));
+      const nextIdx =
+        e.key === 'Home'
+          ? 0
+          : e.key === 'End'
+            ? opts.length - 1
+            : e.key === 'ArrowDown'
+              ? (curIdx + 1) % opts.length
+              : (curIdx - 1 + opts.length) % opts.length;
+      const nextBtn = opts[nextIdx];
+      if (nextBtn) {
+        setEdgeVoiceValue(nextBtn.getAttribute('data-edge-voice') || 'en-US-AvaMultilingualNeural');
+        nextBtn.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  });
+
+  setEdgeVoiceValue($('edgeVoice')?.value || 'en-US-AvaMultilingualNeural');
 })();
 
 function updateTtsAuthUI() {
@@ -230,7 +374,10 @@ function hydrateForm(s) {
   $('youdaoEndpoint').value = s.endpoints.youdao || 'https://openapi.youdao.com/api';
   syncPresetDropdown('youdaoDomainPreset', 'youdaoModel');
 
-  $('ttsEngine').value = s.tts.engine === 'gemini-tts' ? 'gemini-tts' : 'google-cloud-tts';
+  $('ttsEngine').value =
+    s.tts.engine === 'edge-tts' || s.tts.engine === 'gemini-tts' || s.tts.engine === 'google-cloud-tts'
+      ? s.tts.engine
+      : 'edge-tts';
   $('ttsAuthMode').value = s.tts.authMode || 'service_account';
   $('englishAccent').value = s.tts.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
   $('googleTtsKey').value = s.apiKeys.googleTts || '';
@@ -249,6 +396,7 @@ function hydrateForm(s) {
     ? rawVoice
     : (/Chirp3-HD-([A-Za-z]+)$/.exec(rawVoice)?.[1] || 'Kore');
   setVoicePersonaValue(matchedPersona);
+  setEdgeVoiceValue(s.tts.edgeVoice || 'en-US-AvaMultilingualNeural');
   updateTtsEngineUI();
   rateInput.value = String(s.tts.speakingRate || 1.0);
   rateVal.textContent = Number(rateInput.value).toFixed(2);
@@ -268,7 +416,7 @@ function collectForm() {
       deepseek: $('deepseekEndpoint').value.trim() || 'https://api.deepseek.com',
       qwen: $('qwenEndpoint').value.trim() || 'https://maas.qianwenaiapi.com/compatible-mode/v1',
       youdao: $('youdaoEndpoint').value.trim() || 'https://openapi.youdao.com/api',
-      bing: 'https://www.bing.com/ttranslatev3',
+      bing: 'https://www.bing.com/translator',
       google: 'https://translate.googleapis.com/translate_a/single',
       geminiTts: $('geminiTtsEndpoint').value.trim() || 'https://generativelanguage.googleapis.com/v1beta'
     },
@@ -277,7 +425,7 @@ function collectForm() {
       deepseek: $('deepseekModel').value.trim() || 'deepseek-flash',
       qwen: $('qwenModel').value.trim() || 'qwen3.8-flash',
       youdao: $('youdaoModel').value.trim() || 'general',
-      bing: 'edge-free',
+      bing: 'bing-web-free',
       google: 'gtx-free'
     },
     apiKeys: {
@@ -292,7 +440,12 @@ function collectForm() {
     },
     tts: {
       enabled: true,
-      engine: $('ttsEngine').value === 'gemini-tts' ? 'gemini-tts' : 'google-cloud-tts',
+      engine:
+        $('ttsEngine').value === 'edge-tts' || $('ttsEngine').value === 'gemini-tts' || $('ttsEngine').value === 'google-cloud-tts'
+          ? $('ttsEngine').value
+          : 'edge-tts',
+      defaultMigratedToEdge: true,
+      edgeVoice: $('edgeVoice')?.value || 'en-US-AvaMultilingualNeural',
       authMode: $('ttsAuthMode').value,
       geminiTtsModel: $('geminiTtsModel').value.trim() || 'gemini-3.8-flash-lite-tts',
       ttsStylePrompt: $('ttsStylePrompt').value.trim(),
@@ -343,8 +496,8 @@ $('clearYoudaoBtn').addEventListener('click', () => {
 async function runProviderConnectivityTest(provider, btnId, msgId) {
   const btn = $(btnId);
   const msgEl = $(msgId);
+  if (!btn || !msgEl) return;
   const form = collectForm();
-
   const isFree = provider === 'bing' || provider === 'google';
   const endpoint = isFree ? '' : form.endpoints[provider];
   if (endpoint) {
@@ -400,8 +553,9 @@ async function runProviderConnectivityTest(provider, btnId, msgId) {
     }
     const noticeSuffix = fallbackNotice ? ` · ${fallbackNotice}` : '';
     if (isFree) {
+      const freeLabel = provider === 'bing' ? '必应翻译' : 'Google 翻译';
       msgEl.className = 'test-msg ok';
-      msgEl.textContent = `${provider === 'bing' ? '必应翻译' : 'Google 翻译'}可用（${model}）· ${latencyMs}ms · 响应：“${sampleOutput}”${noticeSuffix}`;
+      msgEl.textContent = `${freeLabel}可用（${model}）· ${latencyMs}ms · 响应：“${sampleOutput}”${noticeSuffix}`;
       return;
     }
     chrome.storage.local.set({ luminaSettings: latestForm }, () => {
@@ -495,7 +649,21 @@ function countConfiguredSecrets(cfg) {
   return count;
 }
 
+let clearConfirmTimer = null;
+let clearConfirmArmed = false;
+
+function resetClearConfirmState() {
+  clearConfirmArmed = false;
+  if (clearConfirmTimer !== null) {
+    clearTimeout(clearConfirmTimer);
+    clearConfirmTimer = null;
+  }
+  const btn = $('clearConfigBtn');
+  if (btn) btn.textContent = '清空当前配置';
+}
+
 $('exportConfigBtn').addEventListener('click', () => {
+  resetClearConfirmState();
   const current = collectForm();
   const payload = {
     app: 'Lumina Translate',
@@ -520,8 +688,49 @@ $('exportConfigBtn').addEventListener('click', () => {
 });
 
 $('importConfigBtn').addEventListener('click', () => {
+  resetClearConfirmState();
   $('importConfigFile').value = '';
   $('importConfigFile').click();
+});
+
+$('clearConfigBtn')?.addEventListener('click', () => {
+  const backupStatus = $('backupStatus');
+  const btn = $('clearConfigBtn');
+  if (!clearConfirmArmed) {
+    clearConfirmArmed = true;
+    if (btn) btn.textContent = '确认清空配置';
+    backupStatus.className = 'test-msg err';
+    backupStatus.textContent = '再次点击「确认清空配置」将清空全部 API 密钥并恢复默认设置（4 秒后自动取消）。';
+    clearConfirmTimer = setTimeout(() => {
+      resetClearConfirmState();
+      if (backupStatus.textContent.includes('再次点击「确认清空配置」')) {
+        backupStatus.className = 'hint';
+        backupStatus.textContent = '已取消清空操作。';
+      }
+    }, 4000);
+    return;
+  }
+
+  resetClearConfirmState();
+  stopTtsPlayback();
+  const defaults = mergeSettings({});
+  hydrateForm(defaults);
+  const cleanSaved = collectForm();
+
+  ['testMsgGemini', 'testMsgDeepseek', 'testMsgQwen', 'testMsgYoudao', 'testMsgFree', 'ttsTestStatus'].forEach((id) => {
+    const el = $(id);
+    if (el) {
+      el.className = 'test-msg';
+      el.textContent = '';
+    }
+  });
+
+  chrome.storage.local.set({ luminaSettings: cleanSaved }, () => {
+    backupStatus.className = 'test-msg ok';
+    backupStatus.textContent = '已清空全部 API 密钥并恢复默认配置，所有变更已立即生效。';
+    statusEl.textContent = '已清空并恢复默认配置';
+    setTimeout(() => { statusEl.textContent = ''; }, 2400);
+  });
 });
 
 $('importConfigFile').addEventListener('change', (e) => {
@@ -588,6 +797,8 @@ function stopTtsPlayback() {
     }
   }
   activeTtsLang = null;
+  const ttsSection = $('ttsSection');
+  if (ttsSection) ttsSection.classList.remove('is-auditioning');
   if ($('testTtsEnUsBtn')) $('testTtsEnUsBtn').textContent = '测试美音';
   if ($('testTtsEnGbBtn')) $('testTtsEnGbBtn').textContent = '测试英音';
   if ($('testTtsZhBtn')) $('testTtsZhBtn').textContent = '测试中文';
@@ -641,7 +852,9 @@ function runTtsTest(langKey) {
         ? 'Precision and restraint turn software into an effortless instrument.'
         : '极简与克制，让阅读与翻译在指尖自然流淌。';
 
+  const isEdgeTts = next.tts.engine === 'edge-tts';
   const isGeminiTts = next.tts.engine === 'gemini-tts';
+  const edgeVoice = next.tts.edgeVoice || 'en-US-AvaMultilingualNeural';
   const geminiTtsModel = next.tts.geminiTtsModel || 'gemini-3.8-flash-lite-tts';
 
   chrome.storage.local.set({ luminaSettings: next }, async () => {
@@ -651,13 +864,17 @@ function runTtsTest(langKey) {
     }
     if (reqId !== ttsTestSeq) return;
     activeTtsLang = langKey;
+    const ttsSection = $('ttsSection');
+    if (ttsSection) ttsSection.classList.add('is-auditioning');
     $(btnId).textContent = `停止${labelText}`;
     ttsTestStatusEl.className = 'test-msg';
-    ttsTestStatusEl.textContent = isGeminiTts
-      ? `正在请求 Gemini-TTS（${geminiTtsModel} · ${voicePersona} · ${labelText}）…`
-      : isMix
-        ? `正在并行合成 Chirp 3: HD · ${voicePersona}（中文 + ${englishAccent === 'en-GB' ? '英音' : '美音'}混读）…`
-        : `正在请求 Google Cloud TTS（Chirp 3: HD · ${voicePersona} · ${labelText}）…`;
+    ttsTestStatusEl.textContent = isEdgeTts
+      ? `正在请求微软神经语音（免 Key · ${edgeVoice.replace(/^(en-US|zh-CN|en-GB)-|MultilingualNeural$|Neural$/g, '')} · ${labelText}）…`
+      : isGeminiTts
+        ? `正在请求 Gemini-TTS（${geminiTtsModel} · ${voicePersona} · ${labelText}）…`
+        : isMix
+          ? `正在并行合成 Chirp 3: HD · ${voicePersona}（中文 + ${englishAccent === 'en-GB' ? '英音' : '美音'}混读）…`
+          : `正在请求 Google Cloud TTS（Chirp 3: HD · ${voicePersona} · ${labelText}）…`;
 
     const startedAt = Date.now();
     chrome.runtime.sendMessage(
@@ -668,6 +885,7 @@ function runTtsTest(langKey) {
           lang,
           englishAccent,
           voicePersona,
+          edgeVoice,
           ttsEngine: next.tts.engine,
           geminiTtsModel,
           ttsStylePrompt: next.tts.ttsStylePrompt
@@ -712,7 +930,7 @@ function runTtsTest(langKey) {
               if (idx === queue.length - 1 && reqId === ttsTestSeq) {
                 stopTtsPlayback();
                 ttsTestStatusEl.className = 'test-msg ok';
-                ttsTestStatusEl.textContent = `${labelText}系统自带语音朗读完成（如需高质量云端音色，可配置 GCP TTS 或 Gemini-TTS）`;
+                ttsTestStatusEl.textContent = `${labelText}系统自带语音朗读完成（推荐使用微软免费神经语音，或配置 GCP TTS / Gemini-TTS）`;
               }
             };
             utter.onerror = () => {
@@ -762,3 +980,31 @@ $('testTtsEnUsBtn').addEventListener('click', () => runTtsTest('en-us'));
 $('testTtsEnGbBtn').addEventListener('click', () => runTtsTest('en-gb'));
 $('testTtsZhBtn').addEventListener('click', () => runTtsTest('zh'));
 $('testTtsMixBtn').addEventListener('click', () => runTtsTest('mix'));
+
+// Localized cursor border spotlight on provider cards (zero 3D tilt, rAF-coalesced)
+document.querySelectorAll('.provider-card').forEach((card) => {
+  let rafId = null;
+  let lastX = 0;
+  let lastY = 0;
+  card.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch') return;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    if (rafId !== null) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      const rect = card.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      card.style.setProperty('--mx', `${(lastX - rect.left).toFixed(1)}px`);
+      card.style.setProperty('--my', `${(lastY - rect.top).toFixed(1)}px`);
+      card.style.setProperty('--spot-opacity', '1');
+    });
+  }, { passive: true });
+  card.addEventListener('pointerleave', () => {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    card.style.setProperty('--spot-opacity', '0');
+  }, { passive: true });
+});

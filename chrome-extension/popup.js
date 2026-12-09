@@ -1,6 +1,7 @@
 let currentSettings = { ...globalThis.LUMINA_DEFAULTS };
 let lastResult = null;
 let audioPlayer = null;
+let popupTranslateSeq = 0;
 
 const fromLangLabel = document.getElementById('fromLangLabel');
 const toLangLabel = document.getElementById('toLangLabel');
@@ -12,6 +13,7 @@ const resultBox = document.getElementById('resultBox');
 const resultText = document.getElementById('resultText');
 const statusMsg = document.getElementById('statusMsg');
 const youdaoDictLink = document.getElementById('youdaoDictLink');
+const popupPanel = document.getElementById('popupPanel');
 
 const PROVIDER_NAMES = {
   gemini: 'Gemini',
@@ -70,34 +72,48 @@ chrome.storage.onChanged.addListener((changes, area) => {
 function runQuickTranslate() {
   const text = sourceInput.value.trim();
   if (!text) return;
+  const reqSeq = ++popupTranslateSeq;
   statusMsg.textContent = '';
   translateBtn.textContent = '翻译中…';
   translateBtn.disabled = true;
+  if (popupPanel) popupPanel.classList.add('is-loading');
 
-  chrome.runtime.sendMessage(
-    {
-      type: 'LUMINA_TRANSLATE',
-      payload: {
-        text,
-        provider: currentSettings.provider,
-        targetLang: currentSettings.targetLang
+  const finishLoading = () => {
+    if (reqSeq !== popupTranslateSeq) return;
+    translateBtn.textContent = '翻译';
+    translateBtn.disabled = false;
+    if (popupPanel) popupPanel.classList.remove('is-loading');
+  };
+
+  const dispatchBg = (providerToUse, overrideNotice) => {
+    chrome.runtime.sendMessage(
+      {
+        type: 'LUMINA_TRANSLATE',
+        payload: {
+          text,
+          provider: providerToUse,
+          targetLang: currentSettings.targetLang
+        }
+      },
+      (response) => {
+        if (reqSeq !== popupTranslateSeq) return;
+        finishLoading();
+        if (chrome.runtime.lastError || !response?.ok) {
+          statusMsg.textContent = response?.error || chrome.runtime.lastError?.message || '翻译失败';
+          return;
+        }
+        lastResult = response.data;
+        resultText.textContent = response.data.translatedText;
+        resultBox.classList.add('visible');
+        const notice = overrideNotice || response.data?.fallbackNotice;
+        if (notice) {
+          statusMsg.textContent = notice;
+        }
       }
-    },
-    (response) => {
-      translateBtn.textContent = '翻译';
-      translateBtn.disabled = false;
-      if (chrome.runtime.lastError || !response?.ok) {
-        statusMsg.textContent = response?.error || chrome.runtime.lastError?.message || '翻译失败';
-        return;
-      }
-      lastResult = response.data;
-      resultText.textContent = response.data.translatedText;
-      resultBox.classList.add('visible');
-      if (response.data?.fallbackNotice) {
-        statusMsg.textContent = response.data.fallbackNotice;
-      }
-    }
-  );
+    );
+  };
+
+  dispatchBg(currentSettings.provider, '');
 }
 
 swapLangBtn.addEventListener('click', () => {
@@ -130,6 +146,12 @@ sourceInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     runQuickTranslate();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    stopPopupAudio();
   }
 });
 

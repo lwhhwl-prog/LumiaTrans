@@ -5,6 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Lumina 扩展设置</title>
   <style>
+    @property --beam-angle {
+      syntax: "<angle>";
+      inherits: false;
+      initial-value: 0deg;
+    }
     :root {
       color-scheme: light dark;
       --bg: #edf2f9;
@@ -125,6 +130,7 @@
       letter-spacing: -0.01em;
     }
     .provider-card {
+      position: relative;
       background: var(--subcard);
       border: 1px solid var(--border);
       border-radius: 16px;
@@ -133,6 +139,37 @@
       flex-direction: column;
       gap: 12px;
       box-shadow: inset 0 1px 0 var(--rim-top);
+    }
+    .provider-card::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      padding: 1.5px;
+      pointer-events: none;
+      z-index: 2;
+      opacity: var(--spot-opacity, 0);
+      background: radial-gradient(
+        240px circle at var(--mx, 50%) var(--my, 50%),
+        rgba(0, 113, 227, 0.42),
+        rgba(56, 189, 248, 0.18) 40%,
+        transparent 72%
+      );
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+      transition: opacity 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    @media (prefers-color-scheme: dark) {
+      .provider-card::after {
+        background: radial-gradient(
+          240px circle at var(--mx, 50%) var(--my, 50%),
+          rgba(78, 165, 255, 0.46),
+          rgba(125, 211, 252, 0.2) 40%,
+          transparent 72%
+        );
+      }
     }
     .provider-head {
       display: flex;
@@ -510,13 +547,84 @@
     .btn-ghost:hover { border-color: var(--accent); color: var(--accent); }
     .btn-sm { padding: 7px 13px; font-size: 12px; border-radius: 10px; }
     .status { font-size: 13px; color: var(--accent); font-weight: 500; }
+
+    /* State-driven Orbiting Border Beam on TTS section strictly while auditioning audio */
+    .gm-beam-wrap {
+      position: absolute !important;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      z-index: 1;
+      opacity: 0;
+      transition: opacity 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    section.is-auditioning > .gm-beam-wrap {
+      opacity: 1;
+    }
+    .gm-beam-ring {
+      position: absolute;
+      inset: -1px;
+      border-radius: inherit;
+      padding: 1.5px;
+      background: conic-gradient(
+        from var(--beam-angle),
+        transparent 0deg,
+        transparent 254deg,
+        rgba(56, 189, 248, 0.3) 292deg,
+        rgba(0, 113, 227, 0.92) 326deg,
+        rgba(129, 140, 248, 0.84) 346deg,
+        transparent 360deg
+      );
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+      animation: gmBeamOrbit 2.4s linear infinite;
+      animation-play-state: paused;
+    }
+    .gm-beam-halo {
+      position: absolute;
+      inset: -1px;
+      border-radius: inherit;
+      padding: 2px;
+      background: conic-gradient(
+        from var(--beam-angle),
+        transparent 0deg,
+        transparent 268deg,
+        rgba(56, 189, 248, 0.34) 320deg,
+        rgba(129, 140, 248, 0.3) 346deg,
+        transparent 360deg
+      );
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+      filter: blur(5px);
+      opacity: 0.68;
+      animation: gmBeamOrbit 2.4s linear infinite;
+      animation-play-state: paused;
+    }
+    section.is-auditioning > .gm-beam-wrap .gm-beam-ring,
+    section.is-auditioning > .gm-beam-wrap .gm-beam-halo {
+      animation-play-state: running;
+    }
+    @keyframes gmBeamOrbit {
+      from { --beam-angle: 0deg; }
+      to { --beam-angle: 360deg; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .gm-beam-ring,
+      .gm-beam-halo {
+        animation: none !important;
+      }
+    }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
       <h1>Lumina 设置 <span style="font-size:13px;font-weight:500;color:var(--muted);margin-left:6px;font-variant-numeric:tabular-nums;">v1.5.0</span></h1>
-      <p>完整配置 Gemini / DeepSeek / Qwen 大模型、有道翻译（应用 ID / 应用密钥）与 Google Cloud TTS / Gemini-TTS 系列双语朗读。所有密钥仅保存在本机 Chrome 扩展存储中，直连官方接口。</p>
+      <p>完整配置 2 组免 Key 免费引擎（必应 / Google）、Gemini / DeepSeek / Qwen 大模型、有道翻译（应用 ID / 应用密钥）与 Google Cloud TTS / Gemini-TTS 双语朗读。所有密钥仅保存在本机 Chrome 扩展存储中，直连官方接口。</p>
     </header>
 
     <section>
@@ -525,6 +633,7 @@
         <div class="tts-btn-group">
           <button type="button" id="exportConfigBtn" class="btn btn-ghost btn-sm">导出配置备份 (.json)</button>
           <button type="button" id="importConfigBtn" class="btn btn-ghost btn-sm">导入配置恢复</button>
+          <button type="button" id="clearConfigBtn" class="btn btn-ghost btn-sm">清空当前配置</button>
           <input id="importConfigFile" type="file" accept=".json,application/json" style="display:none;" />
         </div>
       </div>
@@ -544,7 +653,7 @@
               <option value="qwen">Alibaba Qwen (通义千问)</option>
             </optgroup>
             <optgroup label="免配置免费引擎（零 Key）">
-              <option value="bing">必应翻译（微软免费直连）</option>
+              <option value="bing">必应翻译（免费直连 · 国内稳定）</option>
               <option value="google">Google 翻译（免费直连 · 不可达自动切必应）</option>
             </optgroup>
           </select>
@@ -585,13 +694,13 @@
 
       <div class="provider-card" style="margin-top: 14px;">
         <div class="provider-head">
-          <span class="provider-title">免配置免费翻译引擎（必应 / Google · 零 API Key）</span>
+          <span class="provider-title">免配置免费翻译引擎（必应 / Google · 零 Key）</span>
           <div class="tts-btn-group">
             <button type="button" id="testBingBtn" class="btn btn-ghost btn-sm">测试必应</button>
             <button type="button" id="testGoogleBtn" class="btn btn-ghost btn-sm">测试 Google</button>
           </div>
         </div>
-        <span id="testMsgFree" class="test-msg">开箱即用：必应翻译支持国内稳定直连与双语文档批量翻译；Google 翻译在 4.5s 内不可达时将自动静默切换必应并在卡片角落轻量提示。浮窗底部按 1–6 可快速切换引擎。</span>
+        <span id="testMsgFree" class="test-msg">开箱即用：必应翻译支持国内直连稳定翻译；Google 翻译若不可达或超过 4.5 秒无响应，系统将自动静默回退必应翻译。浮窗底部按 1–6 可秒切全部引擎。</span>
       </div>
     </section>
 
@@ -803,18 +912,29 @@
       </div>
     </section>
 
-    <section>
-      <h2>语音朗读引擎（Google Cloud TTS / Gemini-TTS 系列）</h2>
+    <section id="ttsSection">
+      <div class="gm-beam-wrap" aria-hidden="true"><div class="gm-beam-halo"></div><div class="gm-beam-ring"></div></div>
+      <h2>语音朗读引擎（微软免费神经语音 / Cloud TTS / Gemini-TTS）</h2>
       <div class="field">
         <label for="ttsEngine">首选语音朗读引擎</label>
         <select id="ttsEngine">
+          <option value="edge-tts">微软 Edge 神经语音（免费免 Key · 24kHz 神经音质 · 推荐）</option>
           <option value="google-cloud-tts">Google Cloud Text-to-Speech（Chirp 3: HD · 低延时并发混读）</option>
           <option value="gemini-tts">Gemini-TTS 系列模型（Gemini 3.8 / 2.5 · 原生端到端双语朗读）</option>
         </select>
       </div>
 
+      <!-- Microsoft Edge Free Neural TTS Notice -->
+      <div id="edgeTtsFields" class="provider-card">
+        <div class="provider-head">
+          <span class="provider-title">微软 Edge 神经语音（开箱即用 · 无需任何 API Key）</span>
+          <span class="hint" style="color:var(--ok);font-weight:600;">免费免密钥 · 24kHz MP3</span>
+        </div>
+        <span class="hint">直连微软官方 24kHz 神经网络语音通道，内置 Ava / Andrew 旗舰中英混读声线及晓晓、云希、Sonia、Ryan 等精选音色；点击音标自动切换美音/英音，弱网或节点受限时自动降级为系统自带语音。</span>
+      </div>
+
       <!-- Google Cloud TTS Credential Fields -->
-      <div id="gcpTtsFields" style="display:flex;flex-direction:column;gap:14px;">
+      <div id="gcpTtsFields" style="display:none;flex-direction:column;gap:14px;">
         <div class="grid-2">
           <div class="field">
             <label for="ttsAuthMode">Google Cloud 鉴权方式</label>
@@ -887,7 +1007,99 @@
       </div>
 
       <div class="grid-2">
-        <div class="field">
+        <div class="field" id="edgeVoiceField">
+          <label id="edgeVoiceLabel" for="edgeVoiceTrigger">微软神经语音声线（免 Key · 支持纯中文 / 纯英文 / 中英混读）</label>
+          <input type="hidden" id="edgeVoice" value="en-US-AvaMultilingualNeural" />
+          <div id="edgeVoiceSelect" class="voice-select">
+            <button
+              type="button"
+              id="edgeVoiceTrigger"
+              class="voice-trigger"
+              aria-haspopup="listbox"
+              aria-expanded="false"
+              aria-labelledby="edgeVoiceLabel"
+            >
+              <span class="voice-trigger-main">
+                <svg class="voice-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path>
+                </svg>
+                <span id="edgeVoiceDisplay" class="voice-trigger-text">Ava · 旗舰双语女声 — 自然通透，单声线无缝中英混读</span>
+              </span>
+              <svg class="voice-trigger-caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </button>
+            <div id="edgeVoiceMenu" class="voice-menu" role="listbox" aria-labelledby="edgeVoiceLabel">
+              <div class="voice-group">
+                <div class="voice-group-label">女声 · 微软神经语音（免 Key）</div>
+                <button type="button" class="voice-option" role="option" data-edge-voice="en-US-AvaMultilingualNeural" data-label="Ava · 旗舰双语女声" data-note="自然通透，单声线无缝中英混读">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Ava · 旗舰双语女声</span><span class="voice-option-rec">推荐</span></span>
+                      <span class="voice-option-note">自然通透，单声线无缝中英混读</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+                <button type="button" class="voice-option" role="option" data-edge-voice="zh-CN-XiaoxiaoNeural" data-label="晓晓 (Xiaoxiao) · 中文女声" data-note="温润亲和，中文精读口碑旗舰">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>晓晓 (Xiaoxiao) · 中文女声</span><span class="voice-option-rec">推荐</span></span>
+                      <span class="voice-option-note">温润亲和，中文精读口碑旗舰</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+                <button type="button" class="voice-option" role="option" data-edge-voice="en-GB-SoniaNeural" data-label="Sonia · 英式女声" data-note="地道英伦腔，清晰优雅适合精听">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Sonia · 英式女声</span></span>
+                      <span class="voice-option-note">地道英伦腔，清晰优雅适合精听</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+              </div>
+              <div class="voice-group">
+                <div class="voice-group-label">男声 · 微软神经语音（免 Key）</div>
+                <button type="button" class="voice-option" role="option" data-edge-voice="en-US-AndrewMultilingualNeural" data-label="Andrew · 旗舰双语男声" data-note="温暖沉稳，播客感中英无缝混读">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Andrew · 旗舰双语男声</span><span class="voice-option-rec">推荐</span></span>
+                      <span class="voice-option-note">温暖沉稳，播客感中英无缝混读</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+                <button type="button" class="voice-option" role="option" data-edge-voice="zh-CN-YunxiNeural" data-label="云希 (Yunxi) · 中文男声" data-note="阳光清朗，中文长文讲解自然">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>云希 (Yunxi) · 中文男声</span></span>
+                      <span class="voice-option-note">阳光清朗，中文长文讲解自然</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+                <button type="button" class="voice-option" role="option" data-edge-voice="en-GB-RyanNeural" data-label="Ryan · 英式男声" data-note="克制磁性的标准英式朗读">
+                  <span class="voice-option-left">
+                    <svg class="voice-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 10v3"></path><path d="M6 6v11"></path><path d="M10 3v18"></path><path d="M14 8v7"></path><path d="M18 5v13"></path><path d="M22 10v3"></path></svg>
+                    <span class="voice-option-body">
+                      <span class="voice-option-head"><span>Ryan · 英式男声</span></span>
+                      <span class="voice-option-note">克制磁性的标准英式朗读</span>
+                    </span>
+                  </span>
+                  <svg class="voice-option-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="field" id="voicePersonaField" style="display:none;">
           <label id="voicePersonaLabel" for="voicePersonaTrigger">统一朗读音色（Chirp 3: HD & Gemini-TTS 通用双语声线）</label>
           <input type="hidden" id="voicePersona" value="Kore" />
           <div id="voicePersonaSelect" class="voice-select">
@@ -1000,20 +1212,20 @@
           </div>
         </div>
         <div class="field">
-          <label for="englishAccent">默认英语口音（GCP Chirp 3: HD / Gemini-TTS）</label>
+          <label for="englishAccent">默认英语口音（同时作用于纯英与中英混读）</label>
           <select id="englishAccent">
             <option value="en-US">美音 · en-US（默认）</option>
             <option value="en-GB">英音 · en-GB（英式发音）</option>
           </select>
         </div>
-        <div class="field">
+        <div class="field" style="grid-column:1 / -1;">
           <label for="speakingRate">朗读语速 (<span id="rateVal">1.00</span>x)</label>
           <input id="speakingRate" type="range" min="0.75" max="1.4" step="0.05" value="1.0" />
         </div>
       </div>
 
-      <span id="ttsVoiceBindingHint" class="hint" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;">三语同声线绑定：cmn-CN-Chirp3-HD-Kore · en-US-Chirp3-HD-Kore · en-GB-Chirp3-HD-Kore</span>
-      <span id="ttsEngineHint" class="hint">三语同声线混读：同一音色无缝覆盖中文（cmn-CN）、美音（en-US）与英音（en-GB）；划词点击音标可直切美音/英音，中英混排自动并发合成同声线 Chirp 3: HD 音频并在本地自然拼接。</span>
+      <span id="ttsVoiceBindingHint" class="hint" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;">微软神经语音（免 Key）：en-US-AvaMultilingualNeural · 默认英语口音：美音 en-US</span>
+      <span id="ttsEngineHint" class="hint">微软免费神经语音（免 Key）：使用微软官方 24kHz Neural 神经音色，开箱即用零成本；旗舰双语声线支持单声线自然中英混读，划词点击音标可直切美音/英音，弱网异常时自动降级为系统自带语音。</span>
 
       <!-- Dedicated US, UK, Chinese & Mixed Bilingual TTS Test Controls (US First) -->
       <div class="tts-test-bar">

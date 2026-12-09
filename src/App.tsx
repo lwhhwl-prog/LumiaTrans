@@ -2,19 +2,26 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 import { SelectionStage } from './components/SelectionStage';
 import { CrystalPopover, type PopoverAnchor } from './components/CrystalPopover';
+import { ElasticPillIndicator, useElasticPill } from './components/GlassMotionPrimitives';
+
+const preloadDocumentReader = () => import('./components/DocumentReader');
+const preloadConfigStudio = () => import('./components/ConfigStudio');
+const preloadExtensionInspector = () => import('./components/ExtensionInspector');
 
 const DocumentReader = lazy(() =>
-  import('./components/DocumentReader').then((m) => ({ default: m.DocumentReader })),
+  preloadDocumentReader().then((m) => ({ default: m.DocumentReader })),
 );
 const ConfigStudio = lazy(() =>
-  import('./components/ConfigStudio').then((m) => ({ default: m.ConfigStudio })),
+  preloadConfigStudio().then((m) => ({ default: m.ConfigStudio })),
 );
 const ExtensionInspector = lazy(() =>
-  import('./components/ExtensionInspector').then((m) => ({ default: m.ExtensionInspector })),
+  preloadExtensionInspector().then((m) => ({ default: m.ExtensionInspector })),
 );
 import {
+  DEFAULT_EDGE_VOICE,
   DEFAULT_ENDPOINTS,
   DEFAULT_GEMINI_TTS_ENDPOINT,
+  EDGE_TTS_VOICES,
   MODEL_OPTIONS,
   type ExtensionConfig,
   type ProviderId,
@@ -129,7 +136,8 @@ const DEFAULT_CONFIG: ExtensionConfig = {
   style: 'natural',
   triggerMode: 'icon',
   theme: 'adaptive',
-  ttsEngine: 'google-cloud-tts',
+  ttsEngine: 'edge-tts',
+  edgeVoice: DEFAULT_EDGE_VOICE,
   geminiTtsModel: 'gemini-3.8-flash-lite-tts',
   geminiTtsEndpoint: DEFAULT_GEMINI_TTS_ENDPOINT,
   ttsStylePrompt: '',
@@ -141,25 +149,41 @@ const DEFAULT_CONFIG: ExtensionConfig = {
 
 const STUDIO_CONFIG_KEY = 'lumina_studio_config_v1';
 const STUDIO_THEME_KEY = 'lumina_studio_theme_v1';
+const STUDIO_EDGE_TTS_MIGRATED_KEY = 'lumina_tts_default_edge_v1';
 
 function loadSavedConfig(): ExtensionConfig {
   try {
     const raw = window.localStorage.getItem(STUDIO_CONFIG_KEY);
-    if (!raw) return DEFAULT_CONFIG;
+    if (!raw) {
+      window.localStorage.setItem(STUDIO_EDGE_TTS_MIGRATED_KEY, '1');
+      return DEFAULT_CONFIG;
+    }
     const parsed = JSON.parse(raw) as Partial<ExtensionConfig>;
+    const validEdgeVoice =
+      typeof parsed.edgeVoice === 'string' && EDGE_TTS_VOICES.some((v) => v.id === parsed.edgeVoice)
+        ? parsed.edgeVoice
+        : DEFAULT_CONFIG.edgeVoice;
+    const migratedToEdge = window.localStorage.getItem(STUDIO_EDGE_TTS_MIGRATED_KEY) === '1';
+    let resolvedTtsEngine =
+      parsed.ttsEngine === 'edge-tts' || parsed.ttsEngine === 'gemini-tts' || parsed.ttsEngine === 'google-cloud-tts'
+        ? parsed.ttsEngine
+        : DEFAULT_CONFIG.ttsEngine;
+    if (!migratedToEdge) {
+      resolvedTtsEngine = 'edge-tts';
+      window.localStorage.setItem(STUDIO_EDGE_TTS_MIGRATED_KEY, '1');
+    }
     return {
       ...DEFAULT_CONFIG,
       ...parsed,
       provider:
-        parsed.provider && ['gemini', 'deepseek', 'qwen', 'youdao', 'bing', 'google'].includes(parsed.provider)
+        parsed.provider &&
+        ['gemini', 'deepseek', 'qwen', 'youdao', 'bing', 'google'].includes(parsed.provider)
           ? parsed.provider
           : DEFAULT_CONFIG.provider,
       targetLang: parsed.targetLang === 'en-US' || parsed.targetLang === 'zh-CN' ? parsed.targetLang : DEFAULT_CONFIG.targetLang,
       englishAccent: parsed.englishAccent === 'en-GB' ? 'en-GB' : 'en-US',
-      ttsEngine:
-        parsed.ttsEngine === 'gemini-tts' || parsed.ttsEngine === 'google-cloud-tts'
-          ? parsed.ttsEngine
-          : DEFAULT_CONFIG.ttsEngine,
+      ttsEngine: resolvedTtsEngine,
+      edgeVoice: validEdgeVoice,
     };
   } catch {
     return DEFAULT_CONFIG;
@@ -181,6 +205,8 @@ export default function App() {
   const [config, setConfig] = useState<ExtensionConfig>(() => loadSavedConfig());
   const [isDark, setIsDark] = useState<boolean>(() => loadSavedDark());
   const [activeNav, setActiveNav] = useState<'playground' | 'reader' | 'studio' | 'source'>('playground');
+  const navTrackRef = useRef<HTMLElement | null>(null);
+  const navPillRef = useElasticPill(navTrackRef, activeNav);
   const [capabilities, setCapabilities] = useState<ServerCapabilities | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [downloadToast, setDownloadToast] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
@@ -195,7 +221,7 @@ export default function App() {
   const [translatedText, setTranslatedText] = useState('');
   const [sourceLang, setSourceLang] = useState('en-US');
   const [targetLang, setTargetLang] = useState('zh-CN');
-  const [activePopoverProvider, setActivePopoverProvider] = useState<ProviderId>(() => loadSavedConfig().provider);
+  const [activePopoverProvider, setActivePopoverProvider] = useState<ProviderId>(config.provider);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [translating, setTranslating] = useState(false);
   const [translateError, setTranslateError] = useState<string | null>(null);
@@ -214,6 +240,7 @@ export default function App() {
   const etymologyExpandedRef = useRef<boolean>(etymologyExpanded);
   const [etymologyLoading, setEtymologyLoading] = useState(false);
   const [wordTrail, setWordTrail] = useState<string[]>([]);
+  const wordTrailRef = useRef<string[]>(wordTrail);
   const insightsAbortRef = useRef<AbortController | null>(null);
   const insightsSeqRef = useRef<number>(0);
   const clientInsightsCache = useRef<Map<string, WordInsightsResult>>(new Map());
@@ -221,15 +248,24 @@ export default function App() {
   // Audio playback + bounded true-LRU client-side audio cache (<5ms replay, zero leak)
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const utterancesRef = useRef<SpeechSynthesisUtterance[]>([]);
-  const clientAudioCache = useRef<Map<string, { dataUrl: string; engine: string }>>(new Map());
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const ttsSeqRef = useRef<number>(0);
+  const clientAudioCache = useRef<Map<string, { objectUrl: string; engine: string }>>(new Map());
   const [speakingRole, setSpeakingRole] = useState<'source' | 'target' | null>(null);
   const speakingRoleRef = useRef<'source' | 'target' | null>(null);
   const [loadingAudioRole, setLoadingAudioRole] = useState<'source' | 'target' | null>(null);
   const [speakingAccent, setSpeakingAccent] = useState<'en-US' | 'en-GB' | null>(null);
+  const speakingAccentRef = useRef<'en-US' | 'en-GB' | null>(null);
   const [loadingAccent, setLoadingAccent] = useState<'en-US' | 'en-GB' | null>(null);
   const [speakingHistoryKey, setSpeakingHistoryKey] = useState<string | null>(null);
+  const speakingHistoryKeyRef = useRef<string | null>(null);
   const [auditioningLang, setAuditioningLang] = useState<'en-us' | 'en-gb' | 'zh' | 'mix' | null>(null);
-  const [ttsEngineLabel, setTtsEngineLabel] = useState('Google Cloud TTS');
+  const auditioningLangRef = useRef<'en-us' | 'en-gb' | 'zh' | 'mix' | null>(null);
+  const [ttsEngineLabel, setTtsEngineLabel] = useState('微软语音 · Ava');
+
+  useEffect(() => {
+    wordTrailRef.current = wordTrail;
+  }, [wordTrail]);
 
   useEffect(() => {
     etymologyExpandedRef.current = etymologyExpanded;
@@ -251,6 +287,18 @@ export default function App() {
   }, [speakingRole]);
 
   useEffect(() => {
+    speakingAccentRef.current = speakingAccent;
+  }, [speakingAccent]);
+
+  useEffect(() => {
+    speakingHistoryKeyRef.current = speakingHistoryKey;
+  }, [speakingHistoryKey]);
+
+  useEffect(() => {
+    auditioningLangRef.current = auditioningLang;
+  }, [auditioningLang]);
+
+  useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
     try {
       window.localStorage.setItem(STUDIO_THEME_KEY, isDark ? 'dark' : 'light');
@@ -268,12 +316,28 @@ export default function App() {
     }
   }, [config]);
 
-  // Zero-layout-thrash IntersectionObserver scroll-spy for header navigation
+  // Idle prefetch lower lazy sections so scrolling feels instantaneous with zero skeleton flash
+  useEffect(() => {
+    const prefetch = () => {
+      void preloadDocumentReader();
+      void preloadConfigStudio();
+      void preloadExtensionInspector();
+    };
+    const ric = typeof window !== 'undefined' ? window.requestIdleCallback : undefined;
+    const cic = typeof window !== 'undefined' ? window.cancelIdleCallback : undefined;
+    if (typeof ric === 'function' && typeof cic === 'function') {
+      const id = ric(prefetch, { timeout: 1400 });
+      return () => cic(id);
+    }
+    const timer = globalThis.setTimeout(prefetch, 600);
+    return () => globalThis.clearTimeout(timer);
+  }, []);
+
+  // Zero-layout-thrash IntersectionObserver scroll-spy for header navigation (auto-binds lazy sections as they mount)
   useEffect(() => {
     if (typeof IntersectionObserver === 'undefined') return;
     const ids: Array<'playground' | 'reader' | 'studio' | 'source'> = ['playground', 'reader', 'studio', 'source'];
-    const els = ids.map((id) => document.getElementById(id)).filter((el): el is HTMLElement => Boolean(el));
-    if (els.length === 0) return;
+    const observed = new Set<HTMLElement>();
     const observer = new IntersectionObserver(
       (entries) => {
         const visible = entries
@@ -285,8 +349,33 @@ export default function App() {
       },
       { rootMargin: '-25% 0px -55% 0px', threshold: [0.05, 0.25, 0.5] },
     );
-    els.forEach((el) => observer.observe(el));
-    return () => observer.disconnect();
+
+    const bindSections = () => {
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (el && !observed.has(el)) {
+          observed.add(el);
+          observer.observe(el);
+        }
+      }
+      return observed.size === ids.length;
+    };
+
+    const allBound = bindSections();
+    let mo: MutationObserver | null = null;
+    if (!allBound && typeof MutationObserver !== 'undefined') {
+      mo = new MutationObserver(() => {
+        if (bindSections() && mo) {
+          mo.disconnect();
+          mo = null;
+        }
+      });
+      mo.observe(document.body, { childList: true, subtree: true });
+    }
+    return () => {
+      observer.disconnect();
+      mo?.disconnect();
+    };
   }, []);
 
   // Warm up browser speech synthesis voices once (prevents Chrome cold-start empty voice list)
@@ -312,8 +401,29 @@ export default function App() {
     return () => controller.abort();
   }, []);
 
+  // Revoke all cached Blob ObjectURLs cleanly on unmount
+  useEffect(() => {
+    const cache = clientAudioCache.current;
+    return () => {
+      for (const entry of cache.values()) {
+        try {
+          URL.revokeObjectURL(entry.objectUrl);
+        } catch {
+          // ignore
+        }
+      }
+      cache.clear();
+    };
+  }, []);
+
   // Derive default TTS engine label locally from cached capabilities + config
   useEffect(() => {
+    if (config.ttsEngine === 'edge-tts') {
+      const matchedEdge = EDGE_TTS_VOICES.find((v) => v.id === config.edgeVoice);
+      const shortName = matchedEdge ? matchedEdge.label.split('·')[0].trim() : 'Ava';
+      setTtsEngineLabel(`微软语音 · ${shortName}`);
+      return;
+    }
     setTtsEngineLabel(
       config.ttsEngine === 'gemini-tts'
         ? capabilities && !capabilities.geminiTtsReady
@@ -323,9 +433,12 @@ export default function App() {
           ? '系统自带语音（未配置 GCP TTS）'
           : 'Google Cloud TTS',
     );
-  }, [capabilities, config.ttsEngine, config.geminiTtsModel]);
+  }, [capabilities, config.edgeVoice, config.ttsEngine, config.geminiTtsModel]);
 
   const stopAudio = useCallback(() => {
+    ttsSeqRef.current += 1;
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.onended = null;
@@ -336,6 +449,10 @@ export default function App() {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
+    speakingRoleRef.current = null;
+    speakingAccentRef.current = null;
+    speakingHistoryKeyRef.current = null;
+    auditioningLangRef.current = null;
     setSpeakingRole(null);
     setLoadingAudioRole(null);
     setSpeakingAccent(null);
@@ -348,6 +465,7 @@ export default function App() {
     return () => {
       translateAbortRef.current?.abort();
       insightsAbortRef.current?.abort();
+      ttsAbortRef.current?.abort();
       if (downloadToastTimerRef.current !== null) window.clearTimeout(downloadToastTimerRef.current);
       stopAudio();
     };
@@ -379,7 +497,7 @@ export default function App() {
       if (provider === 'gemini') return config.geminiModel;
       if (provider === 'deepseek') return config.deepseekModel;
       if (provider === 'qwen') return config.qwenModel;
-      if (provider === 'bing') return 'edge-bing-free';
+      if (provider === 'bing') return 'bing-web-free';
       if (provider === 'google') return 'google-gtx-free';
       return config.youdaoDomain;
     },
@@ -452,10 +570,12 @@ export default function App() {
         if (seq !== insightsSeqRef.current || !res.ok) return;
         const data = (await res.json()) as WordInsightsResult;
         if (seq !== insightsSeqRef.current) return;
-        clientInsightsCache.current.set(key, data);
-        if (clientInsightsCache.current.size > MAX_CLIENT_INSIGHTS_CACHE) {
-          const oldest = clientInsightsCache.current.keys().next().value;
-          if (oldest) clientInsightsCache.current.delete(oldest);
+        if (data.phoneticUs || data.phoneticUk || data.etymology) {
+          clientInsightsCache.current.set(key, data);
+          if (clientInsightsCache.current.size > MAX_CLIENT_INSIGHTS_CACHE) {
+            const oldest = clientInsightsCache.current.keys().next().value;
+            if (oldest) clientInsightsCache.current.delete(oldest);
+          }
         }
         setWordInsights(data);
       } catch (err) {
@@ -543,7 +663,7 @@ export default function App() {
         const resolvedProvider = (data.provider || chosenProvider) as ProviderId;
         const notice = typeof data.fallbackNotice === 'string' ? data.fallbackNotice : null;
 
-        // Do not poison the Google cache key if it silently fell back to Bing
+        // Do not poison the source provider cache key if it silently fell back to Bing
         if (!data.fallbackFrom) {
           clientTranslateCache.current.set(cacheKey, {
             translatedText: data.translatedText,
@@ -602,10 +722,22 @@ export default function App() {
 
   const handleTriggerTranslate = useCallback(
     (text: string, anchor: PopoverAnchor) => {
+      wordTrailRef.current = [];
       setWordTrail([]);
       setPopoverAnchor(anchor);
       setPopoverOpen(true);
       runTranslation(text);
+    },
+    [runTranslation],
+  );
+
+  const handleReopenHistoryItem = useCallback(
+    (item: TranslationResult, anchor: PopoverAnchor) => {
+      wordTrailRef.current = [];
+      setWordTrail([]);
+      setPopoverAnchor(anchor);
+      setPopoverOpen(true);
+      runTranslation(item.sourceText, item.provider, item.targetLang);
     },
     [runTranslation],
   );
@@ -623,24 +755,28 @@ export default function App() {
     ) => {
       if (!text.trim()) return;
 
-      if (opts.role && speakingRole === opts.role) {
+      if (opts.role && speakingRoleRef.current === opts.role) {
         stopAudio();
         return;
       }
-      if (opts.accentRole && speakingAccent === opts.accentRole) {
+      if (opts.accentRole && speakingAccentRef.current === opts.accentRole) {
         stopAudio();
         return;
       }
-      if (opts.historyKey && speakingHistoryKey === opts.historyKey) {
+      if (opts.historyKey && speakingHistoryKeyRef.current === opts.historyKey) {
         stopAudio();
         return;
       }
-      if (opts.auditionLang && auditioningLang === opts.auditionLang) {
+      if (opts.auditionLang && auditioningLangRef.current === opts.auditionLang) {
         stopAudio();
         return;
       }
 
       stopAudio();
+      const seq = ttsSeqRef.current;
+      const controller = new AbortController();
+      ttsAbortRef.current = controller;
+
       const isExplicitAccent =
         Boolean(opts.accentRole) ||
         opts.auditionLang === 'en-us' ||
@@ -652,14 +788,24 @@ export default function App() {
           ? (lang as 'en-US' | 'en-GB')
           : config.englishAccent;
       const requestLang = isExplicitAccent ? resolvedAccent : lang.startsWith('zh') ? 'zh-CN' : '';
-      const cacheKey = `${config.ttsEngine}|${config.ttsEngine === 'gemini-tts' ? config.geminiTtsModel : 'chirp3'}|${config.voicePersona}|${resolvedAccent}|${config.speakingRate}|${config.ttsStylePrompt.trim()}|${text}`;
+      const cacheKey =
+        config.ttsEngine === 'edge-tts'
+          ? `edge-tts|${config.edgeVoice}|${requestLang}|${config.englishAccent}|${config.speakingRate}|${text}`
+          : `${config.ttsEngine}|${config.ttsEngine === 'gemini-tts' ? config.geminiTtsModel : 'chirp3'}|${config.voicePersona}|${resolvedAccent}|${config.speakingRate}|${config.ttsStylePrompt.trim()}|${text}`;
 
       if (opts.role) setLoadingAudioRole(opts.role);
       if (opts.accentRole) setLoadingAccent(opts.accentRole);
-      if (opts.historyKey) setSpeakingHistoryKey(opts.historyKey);
-      if (opts.auditionLang) setAuditioningLang(opts.auditionLang);
+      if (opts.historyKey) {
+        speakingHistoryKeyRef.current = opts.historyKey;
+        setSpeakingHistoryKey(opts.historyKey);
+      }
+      if (opts.auditionLang) {
+        auditioningLangRef.current = opts.auditionLang;
+        setAuditioningLang(opts.auditionLang);
+      }
 
       const speakWithBrowserFallback = (label: string) => {
+        if (seq !== ttsSeqRef.current) return;
         if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
           stopAudio();
           return;
@@ -705,10 +851,12 @@ export default function App() {
         );
         if (opts.role) {
           setLoadingAudioRole(null);
+          speakingRoleRef.current = opts.role;
           setSpeakingRole(opts.role);
         }
         if (opts.accentRole) {
           setLoadingAccent(null);
+          speakingAccentRef.current = opts.accentRole;
           setSpeakingAccent(opts.accentRole);
         }
 
@@ -720,9 +868,13 @@ export default function App() {
           const preferredVoice = pickBrowserVoice(seg.lang);
           if (preferredVoice) utterance.voice = preferredVoice;
           if (idx === queue.length - 1) {
-            utterance.onend = () => stopAudio();
+            utterance.onend = () => {
+              if (seq === ttsSeqRef.current) stopAudio();
+            };
           }
-          utterance.onerror = () => stopAudio();
+          utterance.onerror = () => {
+            if (seq === ttsSeqRef.current) stopAudio();
+          };
           retained.push(utterance);
           window.speechSynthesis.speak(utterance);
         });
@@ -740,18 +892,22 @@ export default function App() {
           const res = await fetch('/api/tts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
             body: JSON.stringify({
               text,
               lang: requestLang,
               englishAccent: config.englishAccent,
               ttsEngine: config.ttsEngine,
+              edgeVoice: config.edgeVoice,
               geminiTtsModel: config.geminiTtsModel,
               ttsStylePrompt: config.ttsStylePrompt,
               voicePersona: config.voicePersona,
               speakingRate: config.speakingRate,
             }),
           });
+          if (seq !== ttsSeqRef.current) return;
           const data = await res.json();
+          if (seq !== ttsSeqRef.current) return;
           if (!res.ok || !data.audioContent) {
             if (res.status === 429 || data.fallbackToBrowserSpeech) {
               speakWithBrowserFallback(data.quotaExceeded ? '系统语音（预览免费额度已满）' : '系统语音');
@@ -760,55 +916,81 @@ export default function App() {
             throw new Error(data.error || '语音合成失败');
           }
           const accentTag = resolvedAccent === 'en-GB' ? ' (英音)' : ' (美音)';
+          const safeMime = data.mimeType === 'audio/mp3' ? 'audio/mpeg' : data.mimeType || 'audio/mpeg';
+          const audioBlob = new Blob([decodeBase64ToBytes(data.audioContent)], { type: safeMime });
+          const objectUrl = URL.createObjectURL(audioBlob);
+          const edgeShortVoice =
+            typeof data.model === 'string' && data.model
+              ? data.model.replace(/^(en-US|zh-CN|en-GB)-|MultilingualNeural$|Neural$/g, '')
+              : 'Ava';
           entry = {
-            dataUrl: `data:${data.mimeType || 'audio/mp3'};base64,${data.audioContent}`,
+            objectUrl,
             engine:
-              data.engine === 'google-cloud-tts'
-                ? data.bilingualStitched
-                  ? `Google Cloud TTS · ${config.voicePersona} (中/${resolvedAccent === 'en-GB' ? '英' : '美'})`
-                  : `Google Cloud TTS · ${config.voicePersona}${isExplicitAccent ? accentTag : ''}`
-                : data.engine === 'gemini-tts'
-                  ? `Gemini-TTS (${data.model || config.geminiTtsModel}) · ${config.voicePersona}${isExplicitAccent ? accentTag : ''}`
-                  : 'Gemini-TTS',
+              data.engine === 'edge-tts'
+                ? `微软语音 · ${edgeShortVoice}${isExplicitAccent ? accentTag : ''}`
+                : data.engine === 'google-cloud-tts'
+                  ? data.bilingualStitched
+                    ? `Google Cloud TTS · ${config.voicePersona} (中/${resolvedAccent === 'en-GB' ? '英' : '美'})`
+                    : `Google Cloud TTS · ${config.voicePersona}${isExplicitAccent ? accentTag : ''}`
+                  : data.engine === 'gemini-tts'
+                    ? `Gemini-TTS (${data.model || config.geminiTtsModel}) · ${config.voicePersona}${isExplicitAccent ? accentTag : ''}`
+                    : 'Gemini-TTS',
           };
           cache.set(cacheKey, entry);
           if (cache.size > MAX_CLIENT_AUDIO_CACHE) {
             const oldestKey = cache.keys().next().value;
-            if (oldestKey) cache.delete(oldestKey);
+            if (oldestKey) {
+              const evicted = cache.get(oldestKey);
+              cache.delete(oldestKey);
+              if (evicted) {
+                try {
+                  URL.revokeObjectURL(evicted.objectUrl);
+                } catch {
+                  // ignore
+                }
+              }
+            }
           }
         }
 
+        if (seq !== ttsSeqRef.current) return;
         setTtsEngineLabel(entry.engine);
-        const audio = new Audio(entry.dataUrl);
+        const audio = new Audio(entry.objectUrl);
         audioRef.current = audio;
 
         if (opts.role) {
           setLoadingAudioRole(null);
+          speakingRoleRef.current = opts.role;
           setSpeakingRole(opts.role);
         }
         if (opts.accentRole) {
           setLoadingAccent(null);
+          speakingAccentRef.current = opts.accentRole;
           setSpeakingAccent(opts.accentRole);
         }
 
-        audio.onended = () => stopAudio();
-        audio.onerror = () => stopAudio();
+        audio.onended = () => {
+          if (seq === ttsSeqRef.current) stopAudio();
+        };
+        audio.onerror = () => {
+          if (seq !== ttsSeqRef.current) return;
+          speakWithBrowserFallback('系统语音');
+        };
         await audio.play();
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (seq !== ttsSeqRef.current) return;
         speakWithBrowserFallback('系统语音');
       }
     },
     [
-      auditioningLang,
+      config.edgeVoice,
       config.englishAccent,
       config.geminiTtsModel,
       config.speakingRate,
       config.ttsEngine,
       config.ttsStylePrompt,
       config.voicePersona,
-      speakingAccent,
-      speakingHistoryKey,
-      speakingRole,
       stopAudio,
     ],
   );
@@ -841,6 +1023,7 @@ export default function App() {
       triggerMode: config.triggerMode,
       theme: isDark ? 'dark' : config.theme,
       ttsEngine: config.ttsEngine,
+      edgeVoice: config.edgeVoice,
       geminiTtsModel: config.geminiTtsModel,
       geminiTtsEndpoint: config.geminiTtsEndpoint,
       ttsStylePrompt: config.ttsStylePrompt,
@@ -1004,7 +1187,9 @@ export default function App() {
     (cognateWord: string) => {
       if (!cognateWord) return;
       if (sourceText.trim() && sourceText.trim().toLowerCase() !== cognateWord.toLowerCase()) {
-        setWordTrail((prev) => [...prev.slice(-9), sourceText.trim()]);
+        const nextTrail = [...wordTrailRef.current.slice(-9), sourceText.trim()];
+        wordTrailRef.current = nextTrail;
+        setWordTrail(nextTrail);
       }
       runTranslation(cognateWord, activePopoverProvider, 'zh-CN');
     },
@@ -1012,13 +1197,13 @@ export default function App() {
   );
 
   const handleBackWordTrail = useCallback(() => {
-    setWordTrail((prev) => {
-      if (prev.length === 0) return prev;
-      const targetWord = prev[prev.length - 1];
-      const next = prev.slice(0, -1);
-      window.setTimeout(() => runTranslation(targetWord, activePopoverProvider), 0);
-      return next;
-    });
+    const prev = wordTrailRef.current;
+    if (prev.length === 0) return;
+    const targetWord = prev[prev.length - 1];
+    const next = prev.slice(0, -1);
+    wordTrailRef.current = next;
+    setWordTrail(next);
+    runTranslation(targetWord, activePopoverProvider);
   }, [activePopoverProvider, runTranslation]);
 
   const handleSpeakPopoverAccent = useCallback(
@@ -1056,7 +1241,12 @@ export default function App() {
             Lumina
           </a>
 
-          <nav className="hidden md:flex items-center gap-7 text-[13.5px] font-medium text-slate-600 dark:text-slate-300" aria-label="主导航">
+          <nav
+            ref={navTrackRef}
+            className="liquid-segment gm-pill-track hidden md:flex items-center gap-0.5 p-1 rounded-xl text-[13px] font-medium text-slate-600 dark:text-slate-300"
+            aria-label="主导航"
+          >
+            <ElasticPillIndicator pillRef={navPillRef} variant="segment" className="rounded-lg" />
             {(
               [
                 { id: 'playground', label: '划词体验' },
@@ -1068,20 +1258,15 @@ export default function App() {
               <a
                 key={item.id}
                 href={`#${item.id}`}
+                data-pill-key={item.id}
                 onClick={() => setActiveNav(item.id)}
-                className={`relative py-1 transition-colors whitespace-nowrap shrink-0 ${
+                className={`relative z-10 px-3 py-1 rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 ${
                   activeNav === item.id
                     ? 'text-slate-950 dark:text-white'
                     : 'hover:text-slate-950 dark:hover:text-white'
                 }`}
               >
                 {item.label}
-                <span
-                  aria-hidden="true"
-                  className={`absolute left-0 right-0 -bottom-0.5 h-[1.5px] rounded-full bg-[#0071e3] dark:bg-[#4ea5ff] transition-all duration-200 origin-center ${
-                    activeNav === item.id ? 'opacity-100 scale-x-100' : 'opacity-0 scale-x-0'
-                  }`}
-                />
               </a>
             ))}
           </nav>
@@ -1095,6 +1280,34 @@ export default function App() {
             {downloading ? '打包中…' : '下载插件 .zip'}
           </button>
         </div>
+
+        {/* Compact mobile quick-jump rail */}
+        <nav
+          className="md:hidden border-t border-slate-900/[0.06] dark:border-white/[0.08] px-4 py-1.5 flex items-center justify-between gap-1 overflow-x-auto text-[12px] font-medium text-slate-600 dark:text-slate-300"
+          aria-label="移动端快捷导航"
+        >
+          {(
+            [
+              { id: 'playground', label: '划词体验' },
+              { id: 'reader', label: '文档对照' },
+              { id: 'studio', label: '模型与语音' },
+              { id: 'source', label: '扩展源码' },
+            ] as const
+          ).map((item) => (
+            <a
+              key={item.id}
+              href={`#${item.id}`}
+              onClick={() => setActiveNav(item.id)}
+              className={`px-2.5 py-1 rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                activeNav === item.id
+                  ? 'text-[#0071e3] dark:text-[#60aeff] bg-[#0071e3]/[0.08] dark:bg-[#4ea5ff]/[0.14]'
+                  : 'hover:text-slate-950 dark:hover:text-white'
+              }`}
+            >
+              {item.label}
+            </a>
+          ))}
+        </nav>
       </header>
 
       <main>
@@ -1104,6 +1317,7 @@ export default function App() {
           onToggleDark={handleToggleDark}
           onToggleDirection={handleToggleDirection}
           onTriggerTranslate={handleTriggerTranslate}
+          onReopenHistoryItem={handleReopenHistoryItem}
           onDownloadExtension={handleDownloadExtension}
           downloading={downloading}
           history={history}
@@ -1165,8 +1379,8 @@ export default function App() {
 
       <footer className="border-t border-slate-900/[0.06] dark:border-white/[0.08] py-8">
         <div className="mx-auto max-w-[1160px] px-6 lg:px-8 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <span>Lumina Translate · Chrome Manifest V3 划词翻译扩展</span>
-          <span>DeepSeek · 有道 · 必应 · Google · Gemini · Qwen · 双引擎语音</span>
+          <span>Lumina Translate v1.5.0 · Chrome Manifest V3 划词翻译扩展</span>
+          <span>DeepSeek · 有道 · 必应 · Google · Gemini · Qwen · 微软免费神经语音</span>
         </div>
       </footer>
 
