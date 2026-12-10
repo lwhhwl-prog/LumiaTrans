@@ -3209,6 +3209,255 @@ async function handleUpdatePref(patch = {}) {
   return next;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Vocabulary Book Storage & SRS Helpers (chrome.storage.local)
+// ─────────────────────────────────────────────────────────────────────────────
+const VOCAB_STORAGE_KEY = 'luminaVocab';
+const VOCAB_SETTINGS_KEY = 'luminaVocabSettings';
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function normalizeVocabKey(text) {
+  return String(text || '')
+    .trim()
+    .replace(/^[\s"'`“”‘’.,!?;:()[\]{}<>]+|[\s"'`“”‘’.,!?;:()[\]{}<>]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function isVocabEligibleText(text) {
+  const cleaned = String(text || '')
+    .trim()
+    .replace(/^[\s"'`“”‘’.,!?;:()[\]{}<>]+|[\s"'`“”‘’.,!?;:()[\]{}<>]+$/g, '');
+  if (!cleaned || cleaned.length > 64) return false;
+  if (/[\r\n]/.test(cleaned)) return false;
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  return words.length >= 1 && words.length <= 5;
+}
+
+function sanitizeHttpUrl(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString().slice(0, 500);
+    }
+  } catch {
+    // ignore invalid URLs
+  }
+  return '';
+}
+
+function sanitizeVocabEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const word = String(raw.word || '')
+    .trim()
+    .replace(/^[\s"'`“”‘’.,!?;:()[\]{}<>]+|[\s"'`“”‘’.,!?;:()[\]{}<>]+$/g, '')
+    .slice(0, 64);
+  const id = normalizeVocabKey(raw.id || word);
+  if (!id || !word) return null;
+  const now = Date.now();
+  const status = raw.status === 'mastered' || raw.status === 'learning' ? raw.status : 'new';
+  return {
+    id,
+    word,
+    translation: String(raw.translation || '').trim().slice(0, 320),
+    phoneticUs: raw.phoneticUs ? String(raw.phoneticUs).trim().slice(0, 80) : '',
+    phoneticUk: raw.phoneticUk ? String(raw.phoneticUk).trim().slice(0, 80) : '',
+    etymologySummary: raw.etymologySummary ? String(raw.etymologySummary).trim().slice(0, 220) : '',
+    contextSentence: raw.contextSentence ? String(raw.contextSentence).trim().slice(0, 320) : '',
+    sourceTitle: raw.sourceTitle ? String(raw.sourceTitle).trim().slice(0, 120) : '',
+    sourceUrl: sanitizeHttpUrl(raw.sourceUrl),
+    status,
+    lookupCount: Math.max(1, Math.min(999, Math.round(Number(raw.lookupCount) || 1))),
+    intervalDays: Math.max(0, Math.min(365, Math.round(Number(raw.intervalDays) || 0))),
+    repetitions: Math.max(0, Math.min(999, Math.round(Number(raw.repetitions) || 0))),
+    nextReviewAt: Number.isFinite(Number(raw.nextReviewAt)) ? Number(raw.nextReviewAt) : now,
+    createdAt: Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : now,
+    updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : now
+  };
+}
+
+function applyVocabSrsGrade(entry, grade) {
+  const now = Date.now();
+  if (grade === 'again') {
+    return {
+      ...entry,
+      status: 'learning',
+      repetitions: 0,
+      intervalDays: 0,
+      nextReviewAt: now + 10 * 60 * 1000,
+      updatedAt: now
+    };
+  }
+  if (grade === 'good') {
+    const nextReps = (entry.repetitions || 0) + 1;
+    const nextInterval = nextReps <= 1 ? 1 : nextReps === 2 ? 3 : Math.min(60, Math.round(Math.max(1, entry.intervalDays) * 2.2));
+    return {
+      ...entry,
+      status: nextReps >= 4 ? 'mastered' : 'learning',
+      repetitions: nextReps,
+      intervalDays: nextInterval,
+      nextReviewAt: now + nextInterval * DAY_MS,
+      updatedAt: now
+    };
+  }
+  return {
+    ...entry,
+    status: 'mastered',
+    repetitions: Math.max((entry.repetitions || 0) + 1, 4),
+    intervalDays: Math.max(entry.intervalDays || 0, 30),
+    nextReviewAt: now + 30 * DAY_MS,
+    updatedAt: now
+  };
+}
+
+async function getVocabState() {
+  const res = await chrome.storage.local.get([VOCAB_STORAGE_KEY, VOCAB_SETTINGS_KEY]);
+  const rawList = Array.isArray(res?.[VOCAB_STORAGE_KEY]) ? res[VOCAB_STORAGE_KEY] : [];
+  const entries = rawList.map(sanitizeVocabEntry).filter(Boolean);
+  const rawSettings = res?.[VOCAB_SETTINGS_KEY] && typeof res[VOCAB_SETTINGS_KEY] === 'object' ? res[VOCAB_SETTINGS_KEY] : {};
+  const settings = {
+    highlightEnabled: rawSettings.highlightEnabled !== false,
+    disabledHosts: Array.isArray(rawSettings.disabledHosts)
+      ? Array.from(new Set(rawSettings.disabledHosts.map((h) => String(h || '').trim().toLowerCase()).filter(Boolean))).slice(0, 200)
+      : []
+  };
+  return { entries, settings };
+}
+
+async function saveVocabEntries(entries) {
+  const sorted = entries.slice(0, 2000).sort((a, b) => b.updatedAt - a.updatedAt);
+  await chrome.storage.local.set({ [VOCAB_STORAGE_KEY]: sorted });
+  return sorted;
+}
+
+async function handleVocabToggle(payload) {
+  const word = String(payload?.word || '').trim();
+  const key = normalizeVocabKey(word);
+  if (!key || !isVocabEligibleText(word)) {
+    throw new Error('仅支持收藏单词或 5 词以内的短语');
+  }
+  const { entries } = await getVocabState();
+  const idx = entries.findIndex((e) => e.id === key);
+  if (idx >= 0) {
+    const next = entries.filter((e) => e.id !== key);
+    await saveVocabEntries(next);
+    return { saved: false, entry: null, total: next.length };
+  }
+  const now = Date.now();
+  const created = sanitizeVocabEntry({
+    id: key,
+    word,
+    translation: payload?.translation || '',
+    phoneticUs: payload?.phoneticUs || '',
+    phoneticUk: payload?.phoneticUk || '',
+    etymologySummary: payload?.etymologySummary || '',
+    contextSentence: payload?.contextSentence || '',
+    sourceTitle: payload?.sourceTitle || '',
+    sourceUrl: payload?.sourceUrl || '',
+    status: 'new',
+    lookupCount: 1,
+    intervalDays: 0,
+    repetitions: 0,
+    nextReviewAt: now,
+    createdAt: now,
+    updatedAt: now
+  });
+  const next = await saveVocabEntries([created, ...entries]);
+  return { saved: true, entry: created, total: next.length };
+}
+
+async function handleVocabRecordLookup(payload) {
+  const key = normalizeVocabKey(payload?.word);
+  if (!key) return { entry: null };
+  const { entries } = await getVocabState();
+  const idx = entries.findIndex((e) => e.id === key);
+  if (idx < 0) return { entry: null };
+  const existing = entries[idx];
+  const now = Date.now();
+  const updated = {
+    ...existing,
+    lookupCount: Math.min(999, (existing.lookupCount || 1) + 1),
+    translation: existing.translation || String(payload?.translation || '').trim().slice(0, 320),
+    phoneticUs: existing.phoneticUs || String(payload?.phoneticUs || '').trim().slice(0, 80),
+    phoneticUk: existing.phoneticUk || String(payload?.phoneticUk || '').trim().slice(0, 80),
+    etymologySummary: existing.etymologySummary || String(payload?.etymologySummary || '').trim().slice(0, 220),
+    contextSentence: existing.contextSentence || String(payload?.contextSentence || '').trim().slice(0, 320),
+    updatedAt: now
+  };
+  const next = entries.slice();
+  next[idx] = updated;
+  await saveVocabEntries(next);
+  return { entry: updated };
+}
+
+async function handleVocabUpdate(payload) {
+  const id = normalizeVocabKey(payload?.id || payload?.word);
+  if (!id) throw new Error('缺少单词标识');
+  const { entries } = await getVocabState();
+  if (payload?.action === 'delete') {
+    const next = entries.filter((e) => e.id !== id);
+    await saveVocabEntries(next);
+    return { entries: next };
+  }
+  const idx = entries.findIndex((e) => e.id === id);
+  if (idx < 0) return { entries };
+  let updated = entries[idx];
+  if (payload?.grade === 'again' || payload?.grade === 'good' || payload?.grade === 'easy') {
+    updated = applyVocabSrsGrade(updated, payload.grade);
+  } else if (payload?.status === 'mastered' || payload?.status === 'learning' || payload?.status === 'new') {
+    const now = Date.now();
+    updated = {
+      ...updated,
+      status: payload.status,
+      intervalDays: payload.status === 'mastered' ? Math.max(updated.intervalDays || 0, 30) : 0,
+      nextReviewAt: payload.status === 'mastered' ? now + 30 * DAY_MS : now,
+      updatedAt: now
+    };
+  } else if (payload?.patch && typeof payload.patch === 'object') {
+    updated = sanitizeVocabEntry({ ...updated, ...payload.patch, id: updated.id, updatedAt: Date.now() }) || updated;
+  }
+  const next = entries.slice();
+  next[idx] = updated;
+  const saved = await saveVocabEntries(next);
+  return { entry: updated, entries: saved };
+}
+
+async function handleVocabImport(payload) {
+  const incomingRaw = Array.isArray(payload?.entries) ? payload.entries : [];
+  const valid = incomingRaw.map(sanitizeVocabEntry).filter(Boolean);
+  if (valid.length === 0) throw new Error('未检测到有效的词条数据');
+  const { entries } = await getVocabState();
+  const map = new Map();
+  for (const e of entries) map.set(e.id, e);
+  for (const item of valid) map.set(item.id, item);
+  const saved = await saveVocabEntries(Array.from(map.values()));
+  return { imported: valid.length, total: saved.length, entries: saved };
+}
+
+async function handleVocabSetHighlight(payload) {
+  const { settings } = await getVocabState();
+  const next = {
+    highlightEnabled:
+      typeof payload?.highlightEnabled === 'boolean' ? payload.highlightEnabled : settings.highlightEnabled,
+    disabledHosts: settings.disabledHosts.slice()
+  };
+  const host = String(payload?.disableHost || '').trim().toLowerCase();
+  if (host && !next.disabledHosts.includes(host)) {
+    next.disabledHosts.push(host);
+  }
+  const enableHost = String(payload?.enableHost || '').trim().toLowerCase();
+  if (enableHost) {
+    next.disabledHosts = next.disabledHosts.filter((h) => h !== enableHost);
+  }
+  if (payload?.clearDisabledHosts) {
+    next.disabledHosts = [];
+  }
+  await chrome.storage.local.set({ [VOCAB_SETTINGS_KEY]: next });
+  return { settings: next };
+}
+
 chrome.runtime.onInstalled.addListener((details) => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create(
@@ -3216,6 +3465,16 @@ chrome.runtime.onInstalled.addListener((details) => {
         id: 'lumina-translate-selection',
         title: '使用 Lumina 翻译选中文本',
         contexts: ['selection']
+      },
+      () => {
+        void chrome.runtime.lastError;
+      }
+    );
+    chrome.contextMenus.create(
+      {
+        id: 'lumina-open-vocab',
+        title: '打开 Lumina 单词本与复习卡片',
+        contexts: ['action', 'page']
       },
       () => {
         void chrome.runtime.lastError;
@@ -3257,6 +3516,10 @@ if (chrome.runtime.onStartup?.addListener) {
 }
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === 'lumina-open-vocab') {
+    chrome.tabs.create({ url: chrome.runtime.getURL('vocab.html') });
+    return;
+  }
   if (info.menuItemId === 'lumina-open-doc-reader') {
     chrome.tabs.create({ url: chrome.runtime.getURL('reader.html') });
     return;
@@ -3421,6 +3684,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then((result) => sendResponse({ ok: true, data: result }))
       .catch((error) => sendResponse({ ok: false, error: error.message || '词源与音标获取失败' }));
     return true;
+  }
+
+  if (message?.type === 'LUMINA_VOCAB_LIST') {
+    getVocabState()
+      .then((data) => sendResponse({ ok: true, data }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || '读取单词本失败' }));
+    return true;
+  }
+
+  if (message?.type === 'LUMINA_VOCAB_TOGGLE') {
+    handleVocabToggle(message.payload || {})
+      .then((data) => sendResponse({ ok: true, data }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || '收藏失败' }));
+    return true;
+  }
+
+  if (message?.type === 'LUMINA_VOCAB_RECORD_LOOKUP') {
+    handleVocabRecordLookup(message.payload || {})
+      .then((data) => sendResponse({ ok: true, data }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || '记录查词次数失败' }));
+    return true;
+  }
+
+  if (message?.type === 'LUMINA_VOCAB_UPDATE') {
+    handleVocabUpdate(message.payload || {})
+      .then((data) => sendResponse({ ok: true, data }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || '更新词条失败' }));
+    return true;
+  }
+
+  if (message?.type === 'LUMINA_VOCAB_IMPORT') {
+    handleVocabImport(message.payload || {})
+      .then((data) => sendResponse({ ok: true, data }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || '导入词库失败' }));
+    return true;
+  }
+
+  if (message?.type === 'LUMINA_VOCAB_SET_HIGHLIGHT') {
+    handleVocabSetHighlight(message.payload || {})
+      .then((data) => sendResponse({ ok: true, data }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || '更新阅读微高亮设置失败' }));
+    return true;
+  }
+
+  if (message?.type === 'LUMINA_OPEN_VOCAB') {
+    const url = chrome.runtime.getURL('vocab.html');
+    chrome.tabs.create({ url });
+    sendResponse({ ok: true });
+    return false;
   }
 
   if (message?.type === 'LUMINA_OPEN_READER') {

@@ -62,6 +62,64 @@
     targetLang: 'zh-CN',
     provider: 'deepseek'
   };
+  let vocabEntries = [];
+  let vocabMap = new Map();
+  let vocabSettings = { highlightEnabled: true, disabledHosts: [] };
+  let lastSelectionContext = '';
+  let vocabStyleEl = null;
+  let highlightScanTimer = null;
+  let highlightIdleId = null;
+  let vocabMutationObserver = null;
+  let isScanningVocabMarks = false;
+  let recallHideTimer = null;
+  let activeRecallKey = '';
+
+  function normalizeVocabKey(text) {
+    return String(text || '')
+      .trim()
+      .replace(/^[\s"'`“”‘’.,!?;:()[\]{}<>]+|[\s"'`“”‘’.,!?;:()[\]{}<>]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+  }
+
+  function isVocabEligible(text) {
+    const cleaned = String(text || '')
+      .trim()
+      .replace(/^[\s"'`“”‘’.,!?;:()[\]{}<>]+|[\s"'`“”‘’.,!?;:()[\]{}<>]+$/g, '');
+    if (!cleaned || cleaned.length > 64 || /[\r\n]/.test(cleaned)) return false;
+    const words = cleaned.split(/\s+/).filter(Boolean);
+    return words.length >= 1 && words.length <= 5;
+  }
+
+  function extractContextSentenceFromRange(range, selectedText) {
+    try {
+      const target = String(selectedText || '').trim();
+      if (!range || !target) return '';
+      let node = range.commonAncestorContainer;
+      if (node.nodeType === 3) node = node.parentElement;
+      const blockEl = node?.closest?.('p, li, blockquote, td, th, dd, dt, figcaption, h1, h2, h3, h4, article, section, div');
+      const rawBlock = String((blockEl || node)?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!rawBlock || rawBlock.length <= target.length + 4) return '';
+      const lowerBlock = rawBlock.toLowerCase();
+      const idx = lowerBlock.indexOf(target.toLowerCase());
+      if (idx < 0) return rawBlock.slice(0, 220);
+      let start = idx;
+      while (start > 0 && idx - start < 160) {
+        const ch = rawBlock[start - 1];
+        if (ch === '.' || ch === '!' || ch === '?' || ch === '。' || ch === '！' || ch === '？' || ch === '\n') break;
+        start -= 1;
+      }
+      let end = idx + target.length;
+      while (end < rawBlock.length && end - idx < 200) {
+        const ch = rawBlock[end];
+        end += 1;
+        if (ch === '.' || ch === '!' || ch === '?' || ch === '。' || ch === '！' || ch === '？') break;
+      }
+      return rawBlock.slice(start, end).trim().slice(0, 260);
+    } catch {
+      return '';
+    }
+  }
 
   function extractLookupEnglishWord(raw) {
     const cleaned = String(raw || '').trim().replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, '');
@@ -107,30 +165,52 @@
     }
   }
 
+  function rebuildVocabIndex(entries) {
+    vocabEntries = Array.isArray(entries) ? entries.filter((e) => e && e.id && e.word) : [];
+    vocabMap = new Map();
+    for (const item of vocabEntries) {
+      vocabMap.set(item.id, item);
+    }
+    updateVocabButtonUI();
+    scheduleVocabHighlightScan();
+  }
+
   function loadSettings() {
     if (!isContextValid()) return;
     try {
-      chrome.storage.local.get(['luminaSettings', 'luminaCardSize', 'luminaEtymologyExpanded'], (res) => {
-        if (chrome.runtime.lastError) return;
-        settingsLoaded = true;
-        if (res?.luminaSettings) {
-          settings = { ...settings, ...res.luminaSettings };
-          applyTheme();
+      chrome.storage.local.get(
+        ['luminaSettings', 'luminaCardSize', 'luminaEtymologyExpanded', 'luminaVocab', 'luminaVocabSettings'],
+        (res) => {
+          if (chrome.runtime.lastError) return;
+          settingsLoaded = true;
+          if (res?.luminaSettings) {
+            settings = { ...settings, ...res.luminaSettings };
+            applyTheme();
+          }
+          if (typeof res?.luminaEtymologyExpanded === 'boolean') {
+            etymologyExpanded = res.luminaEtymologyExpanded;
+            renderWordEtymologySection();
+          }
+          if (res?.luminaCardSize && typeof res.luminaCardSize === 'object') {
+            const w = Number(res.luminaCardSize.width);
+            const h = res.luminaCardSize.height == null ? null : Number(res.luminaCardSize.height);
+            savedCardSize = {
+              width: Number.isFinite(w) ? Math.max(300, Math.min(760, Math.round(w))) : 376,
+              height: h !== null && Number.isFinite(h) ? Math.max(185, Math.min(760, Math.round(h))) : null
+            };
+            applySavedCardSize();
+          }
+          if (res?.luminaVocabSettings && typeof res.luminaVocabSettings === 'object') {
+            vocabSettings = {
+              highlightEnabled: res.luminaVocabSettings.highlightEnabled !== false,
+              disabledHosts: Array.isArray(res.luminaVocabSettings.disabledHosts)
+                ? res.luminaVocabSettings.disabledHosts
+                : []
+            };
+          }
+          rebuildVocabIndex(Array.isArray(res?.luminaVocab) ? res.luminaVocab : []);
         }
-        if (typeof res?.luminaEtymologyExpanded === 'boolean') {
-          etymologyExpanded = res.luminaEtymologyExpanded;
-          renderWordEtymologySection();
-        }
-        if (res?.luminaCardSize && typeof res.luminaCardSize === 'object') {
-          const w = Number(res.luminaCardSize.width);
-          const h = res.luminaCardSize.height == null ? null : Number(res.luminaCardSize.height);
-          savedCardSize = {
-            width: Number.isFinite(w) ? Math.max(300, Math.min(760, Math.round(w))) : 376,
-            height: h !== null && Number.isFinite(h) ? Math.max(185, Math.min(760, Math.round(h))) : null
-          };
-          applySavedCardSize();
-        }
-      });
+      );
     } catch {
       // ignore invalidated context
     }
@@ -173,6 +253,17 @@
       settingsLoaded = true;
       settings = { ...settings, ...changes.luminaSettings.newValue };
       applyTheme();
+    }
+    if (changes.luminaVocabSettings?.newValue) {
+      const next = changes.luminaVocabSettings.newValue;
+      vocabSettings = {
+        highlightEnabled: next.highlightEnabled !== false,
+        disabledHosts: Array.isArray(next.disabledHosts) ? next.disabledHosts : []
+      };
+      scheduleVocabHighlightScan();
+    }
+    if (changes.luminaVocab) {
+      rebuildVocabIndex(Array.isArray(changes.luminaVocab.newValue) ? changes.luminaVocab.newValue : []);
     }
     if (typeof changes.luminaEtymologyExpanded?.newValue === 'boolean') {
       etymologyExpanded = changes.luminaEtymologyExpanded.newValue;
@@ -490,6 +581,176 @@
     .lumina-root.dark .lumina-youdao-btn:hover {
       background: rgba(251, 113, 133, 0.24);
       color: #fda4af;
+    }
+
+    .lumina-crystal-btn {
+      display: none;
+      color: var(--text-secondary);
+      transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background 140ms ease, color 140ms ease;
+    }
+
+    .lumina-crystal-btn.visible {
+      display: inline-flex;
+    }
+
+    .lumina-crystal-btn:hover {
+      background: rgba(56, 189, 248, 0.14);
+      color: #0284c7;
+    }
+
+    .lumina-crystal-btn.saved {
+      background: rgba(56, 189, 248, 0.13);
+      color: #0284c7;
+    }
+
+    .lumina-root.dark .lumina-crystal-btn:hover,
+    .lumina-root.dark .lumina-crystal-btn.saved {
+      background: rgba(56, 189, 248, 0.18);
+      color: #38bdf8;
+    }
+
+    .lumina-crystal-btn.pop {
+      animation: luminaCrystalPop 300ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    @keyframes luminaCrystalPop {
+      0% { transform: scale(1); }
+      42% { transform: scale(1.24); }
+      100% { transform: scale(1); }
+    }
+
+    .lumina-lookup-count {
+      display: none;
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .lumina-lookup-count.visible {
+      display: inline;
+    }
+
+    .lumina-recall-card {
+      position: fixed;
+      z-index: 2147483647;
+      width: 284px;
+      max-width: calc(100vw - 24px);
+      padding: 11px 13px;
+      border-radius: 16px;
+      background: var(--glass-bg);
+      backdrop-filter: blur(28px) saturate(210%);
+      -webkit-backdrop-filter: blur(28px) saturate(210%);
+      border: 1px solid var(--glass-border);
+      box-shadow: var(--card-shadow);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      opacity: 0;
+      pointer-events: none;
+      transform: translate3d(0, 4px, 0) scale(0.98);
+      transition: opacity 140ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .lumina-recall-card.visible {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+
+    .lumina-recall-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .lumina-recall-word {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+      word-break: break-word;
+    }
+
+    .lumina-recall-meta {
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .lumina-recall-phonetic {
+      margin-top: 2px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    .lumina-recall-trans {
+      margin-top: 6px;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--text-primary);
+      word-break: break-word;
+    }
+
+    .lumina-recall-actions {
+      margin-top: 9px;
+      padding-top: 8px;
+      border-top: 1px solid var(--divider);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .lumina-recall-btn-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .lumina-recall-btn {
+      border: 1px solid var(--divider);
+      background: var(--chip-bg);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 4px 8px;
+      border-radius: 8px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .lumina-recall-btn:hover {
+      background: var(--hover-bg);
+      color: var(--text-primary);
+    }
+
+    .lumina-recall-btn.primary {
+      border-color: rgba(14, 165, 233, 0.32);
+      background: rgba(56, 189, 248, 0.12);
+      color: #0284c7;
+    }
+
+    .lumina-root.dark .lumina-recall-btn.primary {
+      color: #38bdf8;
+      background: rgba(56, 189, 248, 0.16);
+    }
+
+    .lumina-recall-btn.primary:hover {
+      background: rgba(56, 189, 248, 0.22);
+    }
+
+    .lumina-recall-btn.quiet {
+      border-color: transparent;
+      background: transparent;
+      padding: 4px 5px;
+      font-size: 11px;
     }
 
     .lumina-reload-btn {
@@ -1117,13 +1378,107 @@
     close: ['M18 6L6 18', 'M6 6l12 12']
   };
 
-  let rootEl, backTrailBtn, langMetaEl, sourceTextEl, phoneticRowEl, etymBoxEl, targetContainerEl, sourceSpeakBtn, targetSpeakBtn, copyBtn, pinBtn, youdaoDictLink, ttsHintEl, moreTriggerBtn, moreTriggerLabelEl, moreMenuEl, providerSwitchEl, providerPillEl;
+  let rootEl, backTrailBtn, langMetaEl, lookupMetaEl, sourceTextEl, phoneticRowEl, etymBoxEl, targetContainerEl, sourceSpeakBtn, targetSpeakBtn, copyBtn, pinBtn, vocabBtn, youdaoDictLink, ttsHintEl, moreTriggerBtn, moreTriggerLabelEl, moreMenuEl, providerSwitchEl, providerPillEl;
+  let recallCardEl, recallWordEl, recallMetaEl, recallPhoneticEl, recallTransEl, recallSpeakBtn, recallMasterBtn, recallMuteSiteBtn;
   let providerBtns = {};
   let moreMenuBtns = {};
   let moreMenuOpen = false;
   let lastPillX = null;
   let pillStretchTimer = null;
   let cardOpenRaf = null;
+  let crystalSvgSeq = 0;
+
+  function createCrystalBookmarkSvg(saved, size = 16) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+
+    if (saved) {
+      const uid = `lc${++crystalSvgSeq}`;
+      const defs = document.createElementNS(ns, 'defs');
+
+      const grad = document.createElementNS(ns, 'linearGradient');
+      grad.setAttribute('id', `${uid}g`);
+      grad.setAttribute('x1', '6');
+      grad.setAttribute('y1', '2');
+      grad.setAttribute('x2', '18');
+      grad.setAttribute('y2', '22');
+      grad.setAttribute('gradientUnits', 'userSpaceOnUse');
+      [
+        ['0%', '#38BDF8', '1'],
+        ['52%', '#3B82F6', '1'],
+        ['100%', '#6366F1', '1']
+      ].forEach(([offset, color, opacity]) => {
+        const stop = document.createElementNS(ns, 'stop');
+        stop.setAttribute('offset', offset);
+        stop.setAttribute('stop-color', color);
+        stop.setAttribute('stop-opacity', opacity);
+        grad.appendChild(stop);
+      });
+
+      const tableGrad = document.createElementNS(ns, 'linearGradient');
+      tableGrad.setAttribute('id', `${uid}t`);
+      tableGrad.setAttribute('x1', '9');
+      tableGrad.setAttribute('y1', '6.5');
+      tableGrad.setAttribute('x2', '15');
+      tableGrad.setAttribute('y2', '17.5');
+      tableGrad.setAttribute('gradientUnits', 'userSpaceOnUse');
+      [
+        ['0%', '#FFFFFF', '0.65'],
+        ['100%', '#FFFFFF', '0.08']
+      ].forEach(([offset, color, opacity]) => {
+        const stop = document.createElementNS(ns, 'stop');
+        stop.setAttribute('offset', offset);
+        stop.setAttribute('stop-color', color);
+        stop.setAttribute('stop-opacity', opacity);
+        tableGrad.appendChild(stop);
+      });
+
+      defs.append(grad, tableGrad);
+      svg.appendChild(defs);
+
+      const addPath = (d, attrs) => {
+        const p = document.createElementNS(ns, 'path');
+        p.setAttribute('d', d);
+        Object.entries(attrs).forEach(([k, v]) => p.setAttribute(k, String(v)));
+        svg.appendChild(p);
+      };
+      addPath('M12 2L17.8 7.3V16.7L12 22L6.2 16.7V7.3L12 2Z', { fill: `url(#${uid}g)` });
+      addPath('M12 2L6.2 7.3L9.3 8.6L12 6.5V2Z', { fill: '#FFFFFF', 'fill-opacity': '0.34' });
+      addPath('M17.8 16.7L12 22V17.4L14.7 15.4L17.8 16.7Z', { fill: '#0F172A', 'fill-opacity': '0.22' });
+      addPath('M12 6.5L14.7 8.6V15.4L12 17.4L9.3 15.4V8.6L12 6.5Z', {
+        fill: `url(#${uid}t)`,
+        stroke: '#FFFFFF',
+        'stroke-opacity': '0.42',
+        'stroke-width': '0.65'
+      });
+      const glint = document.createElementNS(ns, 'circle');
+      glint.setAttribute('cx', '9.6');
+      glint.setAttribute('cy', '8.7');
+      glint.setAttribute('r', '1.15');
+      glint.setAttribute('fill', '#FFFFFF');
+      glint.setAttribute('fill-opacity', '0.88');
+      svg.appendChild(glint);
+    } else {
+      const addStrokePath = (d, sw, op) => {
+        const p = document.createElementNS(ns, 'path');
+        p.setAttribute('d', d);
+        p.setAttribute('stroke', 'currentColor');
+        p.setAttribute('stroke-width', String(sw));
+        p.setAttribute('stroke-linecap', 'round');
+        p.setAttribute('stroke-linejoin', 'round');
+        if (op !== undefined) p.setAttribute('opacity', String(op));
+        svg.appendChild(p);
+      };
+      addStrokePath('M12 2.2L17.6 7.4V16.6L12 21.8L6.4 16.6V7.4L12 2.2Z', 1.75);
+      addStrokePath('M12 2.4V6.6M12 17.4V21.6M9.3 8.6L12 6.6L14.7 8.6V15.4L12 17.4L9.3 15.4V8.6Z', 1.35, 0.72);
+      addStrokePath('M6.6 7.5L9.3 8.6M17.4 7.5L14.7 8.6M6.6 16.5L9.3 15.4M17.4 16.5L14.7 15.4', 1.2, 0.52);
+    }
+    return svg;
+  }
 
   const PINNED_PROVIDERS = [
     { id: 'deepseek', label: 'DeepSeek', shortLabel: 'DeepSeek', shortcut: 1 },
@@ -1247,10 +1602,31 @@
       const nextText = currentState.translatedText || currentState.sourceText;
       if (nextText) runTranslation(nextText, currentState.provider, nextTarget);
     });
-    meta.append(backTrailBtn, brand, dot, langMetaEl);
+    lookupMetaEl = document.createElement('button');
+    lookupMetaEl.type = 'button';
+    lookupMetaEl.className = 'lumina-lookup-count';
+    lookupMetaEl.style.cssText = 'border:none;background:transparent;padding:0;font:inherit;cursor:pointer;';
+    lookupMetaEl.title = '打开 Lumina 单词本查看全部生词与复习计划';
+    lookupMetaEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      safeSendMessage({ type: 'LUMINA_OPEN_VOCAB' });
+    });
+    meta.append(backTrailBtn, brand, dot, langMetaEl, lookupMetaEl);
 
     const actions = document.createElement('div');
     actions.className = 'lumina-actions';
+
+    vocabBtn = document.createElement('button');
+    vocabBtn.type = 'button';
+    vocabBtn.className = 'lumina-icon-btn lumina-crystal-btn';
+    vocabBtn.title = '收藏到单词本（快捷键 S）';
+    vocabBtn.setAttribute('aria-label', '收藏到单词本');
+    vocabBtn.setAttribute('aria-pressed', 'false');
+    vocabBtn.appendChild(createCrystalBookmarkSvg(false, 16));
+    vocabBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleCurrentWordInVocab();
+    });
 
     youdaoDictLink = document.createElement('a');
     youdaoDictLink.className = 'lumina-icon-btn lumina-youdao-btn';
@@ -1299,9 +1675,91 @@
     closeBtn.appendChild(createSvg(ICONS.close, 14));
     closeBtn.addEventListener('click', () => hideCard(true));
 
-    actions.append(youdaoDictLink, pinBtn, copyBtn, settingsBtn, closeBtn);
+    actions.append(vocabBtn, youdaoDictLink, pinBtn, copyBtn, settingsBtn, closeBtn);
     header.append(meta, actions);
     makeDraggable(header, cardEl);
+
+    // Lightweight 0ms Hover Recall Mini-Card for In-Page Vocabulary Underlines
+    recallCardEl = document.createElement('div');
+    recallCardEl.className = 'lumina-recall-card';
+    recallCardEl.addEventListener('mousedown', (e) => e.stopPropagation());
+    recallCardEl.addEventListener('mouseenter', () => {
+      if (recallHideTimer !== null) {
+        clearTimeout(recallHideTimer);
+        recallHideTimer = null;
+      }
+    });
+    recallCardEl.addEventListener('mouseleave', () => {
+      scheduleHideRecallCard(180);
+    });
+
+    const recallHead = document.createElement('div');
+    recallHead.className = 'lumina-recall-head';
+    recallWordEl = document.createElement('span');
+    recallWordEl.className = 'lumina-recall-word';
+    recallMetaEl = document.createElement('span');
+    recallMetaEl.className = 'lumina-recall-meta';
+    recallHead.append(recallWordEl, recallMetaEl);
+
+    recallPhoneticEl = document.createElement('div');
+    recallPhoneticEl.className = 'lumina-recall-phonetic';
+    recallTransEl = document.createElement('div');
+    recallTransEl.className = 'lumina-recall-trans';
+
+    const recallActions = document.createElement('div');
+    recallActions.className = 'lumina-recall-actions';
+    const recallGroup = document.createElement('div');
+    recallGroup.className = 'lumina-recall-btn-group';
+
+    recallSpeakBtn = document.createElement('button');
+    recallSpeakBtn.type = 'button';
+    recallSpeakBtn.className = 'lumina-recall-btn';
+    recallSpeakBtn.append(createSvg(ICONS.speaker, 12), document.createTextNode('朗读'));
+    recallSpeakBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const entry = vocabMap.get(activeRecallKey);
+      if (!entry) return;
+      const accent = settings.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+      speakAccentWord(entry.word, accent, recallSpeakBtn);
+    });
+
+    recallMasterBtn = document.createElement('button');
+    recallMasterBtn.type = 'button';
+    recallMasterBtn.className = 'lumina-recall-btn primary';
+    recallMasterBtn.append(createSvg(ICONS.check, 12), document.createTextNode('已掌握'));
+    recallMasterBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const key = activeRecallKey;
+      if (!key) return;
+      hideRecallCard();
+      unwrapAllVocabMarks(key);
+      const existing = vocabMap.get(key);
+      if (existing) {
+        vocabMap.set(key, { ...existing, status: 'mastered' });
+      }
+      safeSendMessage({ type: 'LUMINA_VOCAB_UPDATE', payload: { id: key, status: 'mastered' } });
+    });
+
+    recallGroup.append(recallSpeakBtn, recallMasterBtn);
+
+    recallMuteSiteBtn = document.createElement('button');
+    recallMuteSiteBtn.type = 'button';
+    recallMuteSiteBtn.className = 'lumina-recall-btn quiet';
+    recallMuteSiteBtn.textContent = '关闭本站高亮';
+    recallMuteSiteBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const host = String(window.location.hostname || '').toLowerCase();
+      hideRecallCard();
+      unwrapAllVocabMarks(null);
+      if (host && !vocabSettings.disabledHosts.includes(host)) {
+        vocabSettings.disabledHosts.push(host);
+      }
+      safeSendMessage({ type: 'LUMINA_VOCAB_SET_HIGHLIGHT', payload: { disableHost: host } });
+    });
+
+    recallActions.append(recallGroup, recallMuteSiteBtn);
+    recallCardEl.append(recallHead, recallPhoneticEl, recallTransEl, recallActions);
+    rootEl.appendChild(recallCardEl);
 
     // Body
     const body = document.createElement('div');
@@ -1319,7 +1777,7 @@
 
     sourceSpeakBtn = document.createElement('button');
     sourceSpeakBtn.className = 'lumina-icon-btn';
-    sourceSpeakBtn.title = 'Google Cloud TTS 朗读原文';
+    sourceSpeakBtn.title = '朗读原文（微软神经语音）';
     sourceSpeakBtn.appendChild(createSvg(ICONS.speaker, 15));
     sourceSpeakBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1336,7 +1794,7 @@
     targetContainerEl.className = 'lumina-target-text';
     targetSpeakBtn = document.createElement('button');
     targetSpeakBtn.className = 'lumina-icon-btn';
-    targetSpeakBtn.title = 'Google Cloud TTS 朗读译文';
+    targetSpeakBtn.title = '朗读译文（微软神经语音）';
     targetSpeakBtn.appendChild(createSvg(ICONS.speaker, 15));
     targetSpeakBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1839,6 +2297,9 @@
     }
     if (phoneticRowEl) {
       phoneticRowEl.querySelectorAll('.lumina-phonetic-btn.active').forEach((b) => b.classList.remove('active'));
+    }
+    if (recallSpeakBtn) {
+      recallSpeakBtn.classList.remove('active');
     }
     activeAudioRole = null;
   }
@@ -2406,6 +2867,79 @@
     );
   }
 
+  function updateVocabButtonUI(animatePop = false) {
+    if (!vocabBtn) return;
+    const text = (currentState.sourceText || '').trim();
+    const eligible = isVocabEligible(text);
+    vocabBtn.classList.toggle('visible', eligible);
+    if (!eligible) {
+      if (lookupMetaEl) {
+        lookupMetaEl.textContent = '';
+        lookupMetaEl.classList.remove('visible');
+      }
+      return;
+    }
+    const key = normalizeVocabKey(text);
+    const savedEntry = vocabMap.get(key);
+    const isSaved = Boolean(savedEntry);
+    vocabBtn.classList.toggle('saved', isSaved);
+    vocabBtn.setAttribute('aria-pressed', isSaved ? 'true' : 'false');
+    vocabBtn.title = isSaved ? '已收入单词本 · 点击取消（快捷键 S）' : '收藏到单词本（快捷键 S）';
+    vocabBtn.replaceChildren(createCrystalBookmarkSvg(isSaved, 16));
+    if (animatePop && isSaved) {
+      vocabBtn.classList.remove('pop');
+      void vocabBtn.offsetWidth;
+      vocabBtn.classList.add('pop');
+    }
+    if (lookupMetaEl) {
+      if (savedEntry && savedEntry.lookupCount > 1) {
+        lookupMetaEl.textContent = `· 已查 ${savedEntry.lookupCount} 次`;
+        lookupMetaEl.classList.add('visible');
+      } else {
+        lookupMetaEl.textContent = '';
+        lookupMetaEl.classList.remove('visible');
+      }
+    }
+  }
+
+  function buildCurrentEtymologySummary() {
+    const etym = currentWordInsights?.etymology;
+    if (!etym) return '';
+    if (Array.isArray(etym.parts) && etym.parts.length > 0) {
+      return etym.parts.map((p) => (p.gloss ? `${p.text}(${p.gloss})` : p.text)).join(' + ');
+    }
+    return String(etym.mnemonic || '').slice(0, 140);
+  }
+
+  function toggleCurrentWordInVocab() {
+    const word = (currentState.sourceText || '').trim();
+    if (!isVocabEligible(word)) return;
+    const payload = {
+      word,
+      translation: (currentState.translatedText || '').trim(),
+      phoneticUs: currentWordInsights.phoneticUs || '',
+      phoneticUk: currentWordInsights.phoneticUk || '',
+      etymologySummary: buildCurrentEtymologySummary(),
+      contextSentence: lastSelectionContext || '',
+      sourceTitle: String(document.title || '').trim().slice(0, 120),
+      sourceUrl: window.location.href
+    };
+    safeSendMessage({ type: 'LUMINA_VOCAB_TOGGLE', payload }, (res) => {
+      if (!res?.ok) return;
+      const key = normalizeVocabKey(word);
+      if (res.data?.saved && res.data.entry) {
+        vocabMap.set(key, res.data.entry);
+        updateVocabButtonUI(true);
+        showTtsStatusHint('已收入单词本 · 支持复习与阅读高亮', false);
+      } else {
+        vocabMap.delete(key);
+        unwrapAllVocabMarks(key);
+        updateVocabButtonUI(false);
+        showTtsStatusHint('已从单词本移除', false);
+      }
+    });
+  }
+
   function runTranslation(text, providerOverride, targetLangOverride, options = {}) {
     const reqSeq = ++translateRequestSeq;
     if (!options.keepTrail && !providerOverride && !targetLangOverride) {
@@ -2422,6 +2956,7 @@
     currentState.provider = resolvedProvider || settings.provider || 'deepseek';
     const desiredTarget = targetLangOverride || (settingsLoaded ? settings.targetLang : undefined);
     sourceTextEl.textContent = text;
+    updateVocabButtonUI(false);
     updateProviderButtons(Boolean(providerOverride));
     updateTtsHint('');
     if (cardEl) cardEl.classList.add('is-loading');
@@ -2471,6 +3006,32 @@
           updateTtsHint(overrideFallbackNotice || d.fallbackNotice || '');
           langMetaEl.textContent = `${d.sourceLang.startsWith('zh') ? '中文' : d.sourceLang.split('-')[0].toUpperCase()} ⇄ ${d.targetLang.startsWith('zh') ? '中文' : d.targetLang.split('-')[0].toUpperCase()}`;
           targetContainerEl.textContent = d.translatedText;
+
+          // If this word is already in the Vocabulary Book, gently record lookupCount on fresh lookups
+          if (!providerOverride && !targetLangOverride && isVocabEligible(text)) {
+            const key = normalizeVocabKey(text);
+            if (vocabMap.has(key)) {
+              safeSendMessage(
+                {
+                  type: 'LUMINA_VOCAB_RECORD_LOOKUP',
+                  payload: {
+                    word: text,
+                    translation: d.translatedText,
+                    phoneticUs: currentWordInsights.phoneticUs || '',
+                    phoneticUk: currentWordInsights.phoneticUk || '',
+                    etymologySummary: buildCurrentEtymologySummary(),
+                    contextSentence: lastSelectionContext || ''
+                  }
+                },
+                (recRes) => {
+                  if (recRes?.ok && recRes.data?.entry) {
+                    vocabMap.set(key, recRes.data.entry);
+                    updateVocabButtonUI(false);
+                  }
+                }
+              );
+            }
+          }
         }
       );
     };
@@ -2580,6 +3141,7 @@
 
       lastSelectionText = text;
       lastRect = rect;
+      lastSelectionContext = extractContextSentenceFromRange(range, text);
       if (settings.triggerMode === 'instant') {
         hideTrigger();
         openCardAtRect(rect, text);
@@ -2593,6 +3155,7 @@
     if (hostEl && hostEl.contains(e.target)) return;
     closeMoreMenu();
     hideTrigger();
+    hideRecallCard();
     hideCard(false);
   };
 
@@ -2603,6 +3166,7 @@
         return;
       }
       hideTrigger();
+      hideRecallCard();
       hideCard(true);
       return;
     }
@@ -2616,6 +3180,29 @@
       e.preventDefault();
       stepBackWordTrail();
       return;
+    }
+    if (
+      cardEl &&
+      cardEl.classList.contains('visible') &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      (e.key === 's' || e.key === 'S')
+    ) {
+      const target = e.target;
+      if (
+        !target ||
+        (target.tagName !== 'INPUT' &&
+          target.tagName !== 'TEXTAREA' &&
+          target.tagName !== 'SELECT' &&
+          !target.isContentEditable)
+      ) {
+        if (isVocabEligible(currentState.sourceText)) {
+          e.preventDefault();
+          toggleCurrentWordInVocab();
+          return;
+        }
+      }
     }
     if (
       cardEl &&
@@ -2644,6 +3231,294 @@
     }
   };
 
+  // ───────────────────────────────────────────────────────────────────────────
+  // Subtle In-Page Vocabulary Recall Underlines & 0ms Hover Recall Mini-Card
+  // ───────────────────────────────────────────────────────────────────────────
+  const SKIP_HIGHLIGHT_TAGS = new Set([
+    'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'OPTION',
+    'CODE', 'PRE', 'SVG', 'CANVAS', 'IFRAME', 'BUTTON', 'A', 'LUMINA-VOCAB-MARK'
+  ]);
+
+  function ensureVocabMarkStyle() {
+    if (vocabStyleEl && vocabStyleEl.isConnected) return;
+    const existing = document.getElementById('lumina-vocab-mark-style');
+    if (existing) {
+      vocabStyleEl = existing;
+      return;
+    }
+    vocabStyleEl = document.createElement('style');
+    vocabStyleEl.id = 'lumina-vocab-mark-style';
+    vocabStyleEl.textContent = `
+      lumina-vocab-mark {
+        display: inline;
+        border-bottom: 1.5px dashed rgba(14, 165, 233, 0.58);
+        border-radius: 2px;
+        padding-bottom: 0.5px;
+        cursor: help;
+        transition: background-color 140ms ease, border-bottom-color 140ms ease;
+      }
+      lumina-vocab-mark:hover {
+        background-color: rgba(56, 189, 248, 0.14);
+        border-bottom-color: rgba(2, 132, 199, 0.9);
+      }
+    `;
+    (document.head || document.documentElement).appendChild(vocabStyleEl);
+  }
+
+  function isHostHighlightActive() {
+    if (!vocabSettings.highlightEnabled) return false;
+    const proto = String(window.location.protocol || '');
+    if (proto !== 'http:' && proto !== 'https:') return false;
+    const contentType = String(document.contentType || '').toLowerCase();
+    if (contentType === 'application/pdf' || contentType === 'text/plain') return false;
+    const host = String(window.location.hostname || '').toLowerCase();
+    if (host && vocabSettings.disabledHosts.includes(host)) return false;
+    return true;
+  }
+
+  function unwrapAllVocabMarks(targetKey = null) {
+    const selector = targetKey
+      ? `lumina-vocab-mark[data-lumina-vocab="${CSS.escape(targetKey)}"]`
+      : 'lumina-vocab-mark';
+    const marks = document.querySelectorAll(selector);
+    marks.forEach((mark) => {
+      const parent = mark.parentNode;
+      if (!parent) return;
+      parent.replaceChild(document.createTextNode(mark.textContent || ''), mark);
+      parent.normalize();
+    });
+  }
+
+  function escapeRegExp(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function runVocabHighlightScan() {
+    if (!document.body) return;
+    if (!isHostHighlightActive()) {
+      unwrapAllVocabMarks(null);
+      return;
+    }
+    const activeEntries = vocabEntries.filter(
+      (e) => e && e.status !== 'mastered' && e.word && e.word.length >= 2 && /[A-Za-z]/.test(e.word)
+    );
+    if (activeEntries.length === 0) {
+      unwrapAllVocabMarks(null);
+      return;
+    }
+
+    // Remove marks for words that were mastered or deleted since last scan
+    const activeKeySet = new Set(activeEntries.map((e) => e.id));
+    document.querySelectorAll('lumina-vocab-mark').forEach((mark) => {
+      const k = mark.getAttribute('data-lumina-vocab') || '';
+      if (!activeKeySet.has(k)) {
+        const p = mark.parentNode;
+        if (p) {
+          p.replaceChild(document.createTextNode(mark.textContent || ''), mark);
+          p.normalize();
+        }
+      }
+    });
+
+    ensureVocabMarkStyle();
+    const sortedTerms = activeEntries
+      .slice(0, 160)
+      .sort((a, b) => b.word.length - a.word.length)
+      .map((e) => escapeRegExp(e.word));
+    if (sortedTerms.length === 0) return;
+
+    let pattern;
+    try {
+      pattern = new RegExp(`\\b(${sortedTerms.join('|')})\\b`, 'gi');
+    } catch {
+      return;
+    }
+
+    const totalCap = 120;
+    const perWordCap = 8;
+    let totalMarks = document.querySelectorAll('lumina-vocab-mark').length;
+    if (totalMarks >= totalCap) return;
+    const wordCounts = new Map();
+
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || node.nodeValue.trim().length < 2) return NodeFilter.FILTER_REJECT;
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        if (SKIP_HIGHLIGHT_TAGS.has(parent.tagName)) return NodeFilter.FILTER_REJECT;
+        if (parent.isContentEditable) return NodeFilter.FILTER_REJECT;
+        if (parent.closest('lumina-vocab-mark, script, style, code, pre, textarea, input, button, a, [contenteditable="true"], #lumina-translate-shadow-host, #lumina-doc-reader-badge')) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+
+    const candidates = [];
+    let current;
+    let inspected = 0;
+    while ((current = walker.nextNode()) && inspected < 1800) {
+      inspected += 1;
+      pattern.lastIndex = 0;
+      if (pattern.test(current.nodeValue)) {
+        candidates.push(current);
+      }
+    }
+
+    for (const textNode of candidates) {
+      if (totalMarks >= totalCap) break;
+      const text = textNode.nodeValue;
+      if (!text || !textNode.parentNode) continue;
+      pattern.lastIndex = 0;
+      const frag = document.createDocumentFragment();
+      let lastIndex = 0;
+      let changed = false;
+      let match;
+
+      while ((match = pattern.exec(text)) !== null) {
+        if (totalMarks >= totalCap) break;
+        const matchedStr = match[0];
+        const key = normalizeVocabKey(matchedStr);
+        if (!activeKeySet.has(key)) continue;
+        const count = wordCounts.get(key) || 0;
+        if (count >= perWordCap) continue;
+
+        if (match.index > lastIndex) {
+          frag.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+        }
+        const mark = document.createElement('lumina-vocab-mark');
+        mark.setAttribute('data-lumina-vocab', key);
+        mark.textContent = matchedStr;
+        frag.appendChild(mark);
+        lastIndex = match.index + matchedStr.length;
+        wordCounts.set(key, count + 1);
+        totalMarks += 1;
+        changed = true;
+      }
+
+      if (changed) {
+        if (lastIndex < text.length) {
+          frag.appendChild(document.createTextNode(text.slice(lastIndex)));
+        }
+        textNode.parentNode.replaceChild(frag, textNode);
+      }
+    }
+  }
+
+  function scheduleVocabHighlightScan(delayMs = 320) {
+    if (highlightScanTimer !== null) {
+      clearTimeout(highlightScanTimer);
+      highlightScanTimer = null;
+    }
+    highlightScanTimer = setTimeout(() => {
+      highlightScanTimer = null;
+      const exec = () => {
+        highlightIdleId = null;
+        isScanningVocabMarks = true;
+        try {
+          runVocabHighlightScan();
+        } finally {
+          isScanningVocabMarks = false;
+        }
+      };
+      if (typeof window.requestIdleCallback === 'function') {
+        highlightIdleId = window.requestIdleCallback(exec, { timeout: 1400 });
+      } else {
+        exec();
+      }
+    }, delayMs);
+  }
+
+  function ensureVocabMutationObserver() {
+    if (vocabMutationObserver || !document.body || typeof MutationObserver === 'undefined') return;
+    vocabMutationObserver = new MutationObserver((mutations) => {
+      if (isScanningVocabMarks || !isHostHighlightActive() || vocabEntries.length === 0) return;
+      let hasAddedContent = false;
+      for (let i = 0; i < mutations.length; i++) {
+        const m = mutations[i];
+        if (!m.addedNodes || m.addedNodes.length === 0) continue;
+        for (let j = 0; j < m.addedNodes.length; j++) {
+          const n = m.addedNodes[j];
+          if (n.nodeType === 1) {
+            const tag = n.tagName;
+            if (tag === 'LUMINA-VOCAB-MARK' || n.id === 'lumina-translate-shadow-host' || n.id === 'lumina-doc-reader-badge') {
+              continue;
+            }
+            hasAddedContent = true;
+            break;
+          } else if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length >= 2) {
+            hasAddedContent = true;
+            break;
+          }
+        }
+        if (hasAddedContent) break;
+      }
+      if (hasAddedContent) {
+        scheduleVocabHighlightScan(1400);
+      }
+    });
+    vocabMutationObserver.observe(document.body, { childList: true, subtree: true });
+  }
+
+  function showRecallCardForMark(markEl) {
+    const key = markEl.getAttribute('data-lumina-vocab') || '';
+    const entry = vocabMap.get(key);
+    if (!entry) return;
+    ensureUI();
+    if (recallHideTimer !== null) {
+      clearTimeout(recallHideTimer);
+      recallHideTimer = null;
+    }
+    activeRecallKey = key;
+    recallWordEl.textContent = entry.word;
+    recallMetaEl.textContent = entry.lookupCount > 1 ? `已查 ${entry.lookupCount} 次` : '单词本';
+    const ph = entry.phoneticUs ? `美 ${entry.phoneticUs}` : entry.phoneticUk ? `英 ${entry.phoneticUk}` : '';
+    recallPhoneticEl.textContent = ph;
+    recallPhoneticEl.style.display = ph ? 'block' : 'none';
+    recallTransEl.textContent = entry.translation || '点击划词查看完整释义';
+
+    const rect = markEl.getBoundingClientRect();
+    const cardW = Math.min(284, window.innerWidth - 24);
+    const estH = 128;
+    const left = Math.max(12, Math.min(window.innerWidth - cardW - 12, rect.left));
+    const preferAbove = rect.top > estH + 16;
+    const top = preferAbove ? Math.max(12, rect.top - estH - 8) : Math.min(window.innerHeight - estH - 12, rect.bottom + 8);
+    recallCardEl.style.left = `${left}px`;
+    recallCardEl.style.top = `${top}px`;
+    recallCardEl.classList.add('visible');
+  }
+
+  function hideRecallCard() {
+    if (recallHideTimer !== null) {
+      clearTimeout(recallHideTimer);
+      recallHideTimer = null;
+    }
+    activeRecallKey = '';
+    if (recallCardEl) recallCardEl.classList.remove('visible');
+  }
+
+  function scheduleHideRecallCard(delay = 220) {
+    if (recallHideTimer !== null) clearTimeout(recallHideTimer);
+    recallHideTimer = setTimeout(() => {
+      recallHideTimer = null;
+      hideRecallCard();
+    }, delay);
+  }
+
+  const handleVocabMouseOver = (e) => {
+    const mark = e.target?.closest?.('lumina-vocab-mark');
+    if (!mark) return;
+    if (cardEl && cardEl.classList.contains('visible')) return;
+    showRecallCardForMark(mark);
+  };
+
+  const handleVocabMouseOut = (e) => {
+    const mark = e.target?.closest?.('lumina-vocab-mark');
+    if (!mark) return;
+    if (e.relatedTarget && hostEl && hostEl.contains(e.relatedTarget)) return;
+    scheduleHideRecallCard(220);
+  };
+
   const handleRuntimeMessage = (message) => {
     if (message?.type === 'LUMINA_TRIGGER_SELECTION' && message.text) {
       openCardAtRect(lastRect, message.text.trim());
@@ -2663,6 +3538,8 @@
   document.addEventListener('mouseup', handleMouseUp);
   document.addEventListener('mousedown', handleMouseDown);
   document.addEventListener('keydown', handleKeyDown);
+  document.addEventListener('mouseover', handleVocabMouseOver);
+  document.addEventListener('mouseout', handleVocabMouseOut);
   try {
     chrome.runtime.onMessage.addListener(handleRuntimeMessage);
   } catch {
@@ -2768,9 +3645,32 @@
       audioCtx.close().catch(() => {});
       audioCtx = null;
     }
+    if (highlightScanTimer !== null) {
+      clearTimeout(highlightScanTimer);
+      highlightScanTimer = null;
+    }
+    if (highlightIdleId !== null && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(highlightIdleId);
+      highlightIdleId = null;
+    }
+    if (vocabMutationObserver) {
+      vocabMutationObserver.disconnect();
+      vocabMutationObserver = null;
+    }
+    if (recallHideTimer !== null) {
+      clearTimeout(recallHideTimer);
+      recallHideTimer = null;
+    }
+    unwrapAllVocabMarks(null);
+    if (vocabStyleEl) {
+      vocabStyleEl.remove();
+      vocabStyleEl = null;
+    }
     document.removeEventListener('mouseup', handleMouseUp);
     document.removeEventListener('mousedown', handleMouseDown);
     document.removeEventListener('keydown', handleKeyDown);
+    document.removeEventListener('mouseover', handleVocabMouseOver);
+    document.removeEventListener('mouseout', handleVocabMouseOut);
     try {
       chrome.storage.onChanged.removeListener(handleStorageChange);
       chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
@@ -2788,5 +3688,6 @@
   };
 
   loadSettings();
+  ensureVocabMutationObserver();
   maybeMountDocumentReaderBadge();
 })();

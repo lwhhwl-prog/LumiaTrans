@@ -1,4 +1,4 @@
-// Lumina Translate v1.5.0 — Standalone Bilingual Document Reader Controller
+// Lumina Translate v1.6.1 — Standalone Bilingual Document Reader Controller
 // 100% XSS-safe DOM rendering (textContent only), bidirectional highlight, contextual deep explain & TTS
 
 let settings = { ...globalThis.LUMINA_DEFAULTS };
@@ -1234,6 +1234,10 @@ translateAllBtn.addEventListener('click', async () => {
   updateProgressUI();
 });
 
+const openVocabBtn = document.getElementById('openVocabBtn');
+if (openVocabBtn) {
+  openVocabBtn.addEventListener('click', () => chrome.runtime.sendMessage({ type: 'LUMINA_OPEN_VOCAB' }));
+}
 openOptionsBtn.addEventListener('click', () => chrome.runtime.openOptionsPage());
 
 // Pop-out / Dock toggle: detach current tab into a freely movable & resizable native OS popup window

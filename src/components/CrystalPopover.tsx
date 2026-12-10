@@ -11,6 +11,8 @@ import {
 } from '../types';
 import { PhoneticAccentStrip, WordEtymologyBlock } from './WordEtymologyBlock';
 import { BorderBeamOverlay, ElasticPillIndicator, useElasticPill } from './GlassMotionPrimitives';
+import { CrystalBookmarkIcon } from './CrystalBookmarkIcon';
+import { isVocabEligible } from '../lib/vocab';
 
 export interface PopoverAnchor {
   x: number;
@@ -53,6 +55,9 @@ interface CrystalPopoverProps {
   onToggleEtymology?: () => void;
   onSelectCognate?: (word: string) => void;
   onBackWordTrail?: () => void;
+  vocabSaved?: boolean;
+  vocabLookupCount?: number;
+  onToggleVocab?: () => void;
 }
 
 const LANG_SHORT: Record<string, string> = {
@@ -171,11 +176,16 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
   onToggleEtymology,
   onSelectCognate,
   onBackWordTrail,
+  vocabSaved = false,
+  vocabLookupCount = 0,
+  onToggleVocab,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [justSavedAnim, setJustSavedAnim] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [size, setSize] = useState<PopoverSize>(() => loadSavedPopoverSize());
   const copyTimerRef = useRef<number | null>(null);
+  const saveAnimTimerRef = useRef<number | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const outerRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
@@ -262,6 +272,17 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
         e.preventDefault();
         setMoreMenuOpen(false);
         onSwitchProvider(ALL_QUICK_PROVIDERS[idx]);
+      } else if ((e.key === 's' || e.key === 'S') && onToggleVocab && isVocabEligible(sourceText) && translatedText && !loading) {
+        e.preventDefault();
+        if (!vocabSaved) {
+          setJustSavedAnim(true);
+          if (saveAnimTimerRef.current !== null) window.clearTimeout(saveAnimTimerRef.current);
+          saveAnimTimerRef.current = window.setTimeout(() => {
+            saveAnimTimerRef.current = null;
+            setJustSavedAnim(false);
+          }, 360);
+        }
+        onToggleVocab();
       } else if (e.key === 'Escape' && moreMenuOpen) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -270,13 +291,14 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [visible, moreMenuOpen, onSwitchProvider, wordTrail.length, onBackWordTrail]);
+  }, [visible, moreMenuOpen, onSwitchProvider, wordTrail.length, onBackWordTrail, onToggleVocab, sourceText, translatedText, loading, vocabSaved]);
 
-  // Clean up any active drag/resize listener or copy timer on unmount
+  // Clean up any active drag/resize listener or timers on unmount
   useEffect(() => {
     return () => {
       if (dragCleanupRef.current) dragCleanupRef.current();
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (saveAnimTimerRef.current !== null) window.clearTimeout(saveAnimTimerRef.current);
     };
   }, []);
 
@@ -532,9 +554,43 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                     </span>
                   </>
                 )}
+                {vocabSaved && vocabLookupCount >= 2 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums text-[11px] text-[#0071e3] dark:text-[#60aeff] whitespace-nowrap shrink-0">
+                      已查 {vocabLookupCount} 次
+                    </span>
+                  </>
+                )}
               </div>
 
               <div className="flex items-center gap-0.5 shrink-0">
+                {onToggleVocab && isVocabEligible(sourceText) && (
+                  <button
+                    type="button"
+                    disabled={loading || !translatedText}
+                    onClick={() => {
+                      if (!vocabSaved) {
+                        setJustSavedAnim(true);
+                        if (saveAnimTimerRef.current !== null) window.clearTimeout(saveAnimTimerRef.current);
+                        saveAnimTimerRef.current = window.setTimeout(() => {
+                          saveAnimTimerRef.current = null;
+                          setJustSavedAnim(false);
+                        }, 360);
+                      }
+                      onToggleVocab();
+                    }}
+                    title={vocabSaved ? '已收入水晶单词本（点击移除 · 快捷键 S）' : '收入水晶单词本（快捷键 S）'}
+                    aria-label={vocabSaved ? '已收入水晶单词本' : '收入水晶单词本'}
+                    className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-all duration-150 cursor-pointer disabled:opacity-35 ${
+                      vocabSaved
+                        ? 'bg-sky-500/[0.12] dark:bg-sky-400/[0.18] ring-1 ring-sky-500/25'
+                        : 'text-slate-400 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09]'
+                    } ${justSavedAnim ? 'scale-115' : 'scale-100'}`}
+                  >
+                    <CrystalBookmarkIcon filled={vocabSaved} className="w-[15px] h-[15px]" />
+                  </button>
+                )}
                 {sourceText.trim() && (
                   <a
                     href={`https://dict.youdao.com/w/${encodeURIComponent(sourceText.trim())}/`}

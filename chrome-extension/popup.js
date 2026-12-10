@@ -330,6 +330,22 @@ async function launchReaderWithFile(file) {
   }
 }
 
+const openVocabBtn = document.getElementById('openVocabBtn');
+if (openVocabBtn) {
+  chrome.storage.local.get('luminaVocab', (res) => {
+    const list = Array.isArray(res?.luminaVocab) ? res.luminaVocab : [];
+    const now = Date.now();
+    const due = list.filter((e) => e && e.status !== 'mastered' && Number(e.nextReviewAt || 0) <= now).length;
+    openVocabBtn.title = list.length > 0
+      ? `打开单词本 · 已收录 ${list.length} 词${due > 0 ? ` · ${due} 待复习` : ''}`
+      : '打开单词本与复习卡片';
+  });
+  openVocabBtn.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'LUMINA_OPEN_VOCAB' });
+    window.close();
+  });
+}
+
 if (openReaderBtn) {
   openReaderBtn.addEventListener('click', () => {
     chrome.runtime.sendMessage({ type: 'LUMINA_OPEN_READER', payload: {} });

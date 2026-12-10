@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Lumina Translate — 划词与双语文档翻译",
   "short_name": "Lumina",
-  "version": "1.5.0",
-  "description": "轻量清晰的划词与文档双语对照翻译插件，内置免费必应与 Google 翻译，支持 PDF / Word / TXT 双栏对齐高亮、右侧精讲与 DeepSeek / 有道 / Gemini / Qwen / 语音朗读。",
+  "version": "1.6.1",
+  "description": "轻量清晰的划词与文档双语对照翻译插件，内置免费必应与 Google 翻译、默认微软 Edge 神经语音、PDF / Word / TXT 双栏对照精讲与冰蓝紫晶单词本。",
   "permissions": [
     "storage",
     "activeTab",

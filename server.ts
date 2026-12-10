@@ -36,6 +36,8 @@ const ALLOWED_EXTENSION_FILES = [
   'popup.js',
   'reader.html',
   'reader.js',
+  'vocab.html',
+  'vocab.js',
   'options.html',
   'options.js',
   'README.md',
@@ -3526,9 +3528,9 @@ async function startServer() {
     try {
       const manifestFile = await readExtensionFileCached('manifest.json');
       const m = JSON.parse(manifestFile.content) as { version?: string };
-      return m.version || '1.5.0';
+      return m.version || '1.6.1';
     } catch {
-      return '1.5.0';
+      return '1.6.1';
     }
   };
 

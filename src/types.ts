@@ -91,6 +91,27 @@ export interface WordInsightsResult {
   cached?: boolean;
 }
 
+export type VocabStatus = 'new' | 'learning' | 'mastered';
+export type VocabSrsGrade = 'hard' | 'good' | 'easy';
+
+export interface VocabEntry {
+  id: string;
+  word: string;
+  translation: string;
+  phoneticUs?: string;
+  phoneticUk?: string;
+  contextSentence?: string;
+  sourceTitle?: string;
+  sourceUrl?: string;
+  etymologySummary?: string;
+  status: VocabStatus;
+  lookupCount: number;
+  reviewCount: number;
+  nextReviewAt: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface ServerCapabilities {
   gemini: boolean;
   deepseek: boolean;

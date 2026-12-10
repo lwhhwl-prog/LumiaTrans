@@ -2,8 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { motion, AnimatePresence } from 'motion/react';
 import { Languages, Play, Sun, Moon, Volume2, Square, Download, ArrowLeftRight, Copy, Check } from 'lucide-react';
 import { READING_PASSAGES } from '../data/passages';
-import type { ExtensionConfig, TranslationResult } from '../types';
+import type { ExtensionConfig, TranslationResult, VocabEntry } from '../types';
 import type { PopoverAnchor } from './CrystalPopover';
+import { extractContextSentence } from '../lib/vocab';
 import {
   ElasticPillIndicator,
   SpotlightOverlay,
@@ -28,13 +29,16 @@ interface SelectionStageProps {
   isDark: boolean;
   onToggleDark: () => void;
   onToggleDirection: () => void;
-  onTriggerTranslate: (text: string, anchor: PopoverAnchor) => void;
+  onTriggerTranslate: (text: string, anchor: PopoverAnchor, meta?: { contextSentence?: string; sourceTitle?: string }) => void;
   onReopenHistoryItem: (item: TranslationResult, anchor: PopoverAnchor) => void;
   onDownloadExtension: () => void;
   downloading: boolean;
   history: TranslationResult[];
   speakingHistoryKey: string | null;
   onSpeakText: (text: string, lang: string, historyKey?: string) => void;
+  vocabEntries: VocabEntry[];
+  vocabHighlightEnabled: boolean;
+  onMarkVocabMastered: (id: string) => void;
 }
 
 export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
@@ -49,15 +53,31 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
   history,
   speakingHistoryKey,
   onSpeakText,
+  vocabEntries,
+  vocabHighlightEnabled,
+  onMarkVocabMastered,
 }) => {
   const [activePassageId, setActivePassageId] = useState<string>(READING_PASSAGES[0].id);
   const [customText, setCustomText] = useState<string>(
     'Paste any English or Chinese paragraph here, then highlight any phrase to test inline selection translation and bilingual voice playback.',
   );
-  const [microTrigger, setMicroTrigger] = useState<{ text: string; x: number; y: number } | null>(null);
+  const [microTrigger, setMicroTrigger] = useState<{
+    text: string;
+    x: number;
+    y: number;
+    contextSentence?: string;
+    sourceTitle?: string;
+  } | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
   const [copiedHistoryTs, setCopiedHistoryTs] = useState<number | null>(null);
+  const [hoverRecall, setHoverRecall] = useState<{
+    entry: VocabEntry;
+    x: number;
+    y: number;
+    placement: 'above' | 'below';
+  } | null>(null);
   const copyHistoryTimerRef = useRef<number | null>(null);
+  const hoverHideTimerRef = useRef<number | null>(null);
 
   const stageCardRef = useRef<HTMLDivElement>(null);
   const tabTrackRef = useRef<HTMLDivElement>(null);
@@ -68,6 +88,42 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
   // Localized border spotlight only — ZERO 3D tilt so reading text stays razor-sharp and easy to select
   const spotlightHandlers = useSpotlightPointer<HTMLDivElement>({ tiltDeg: 0 });
 
+  const activeVocabMap = useMemo(() => {
+    const m = new Map<string, VocabEntry>();
+    if (!vocabHighlightEnabled) return m;
+    for (const e of vocabEntries) {
+      if (e.status === 'mastered') continue;
+      if (e.word.length >= 2) m.set(e.word.toLowerCase(), e);
+    }
+    return m;
+  }, [vocabEntries, vocabHighlightEnabled]);
+
+  const activeVocabRegex = useMemo(() => {
+    if (!vocabHighlightEnabled || activeVocabMap.size === 0) return null;
+    const sorted = Array.from(activeVocabMap.keys()).sort((a, b) => b.length - a.length);
+    const escaped = sorted.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    try {
+      return new RegExp(`(?<![A-Za-z])(${escaped.join('|')})(?![A-Za-z])`, 'gi');
+    } catch {
+      return null;
+    }
+  }, [activeVocabMap, vocabHighlightEnabled]);
+
+  const scheduleHideRecall = useCallback(() => {
+    if (hoverHideTimerRef.current !== null) window.clearTimeout(hoverHideTimerRef.current);
+    hoverHideTimerRef.current = window.setTimeout(() => {
+      hoverHideTimerRef.current = null;
+      setHoverRecall(null);
+    }, 180);
+  }, []);
+
+  const cancelHideRecall = useCallback(() => {
+    if (hoverHideTimerRef.current !== null) {
+      window.clearTimeout(hoverHideTimerRef.current);
+      hoverHideTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     // Preload opposite theme backdrop during idle time for instant zero-flash theme toggles
     const alt = new Image();
@@ -76,26 +132,41 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
     return () => {
       if (mouseUpTimerRef.current !== null) window.clearTimeout(mouseUpTimerRef.current);
       if (copyHistoryTimerRef.current !== null) window.clearTimeout(copyHistoryTimerRef.current);
+      if (hoverHideTimerRef.current !== null) window.clearTimeout(hoverHideTimerRef.current);
     };
   }, [isDark]);
 
-  // Dismiss floating micro-trigger cleanly if the page scrolls or resizes
+  // Dismiss floating micro-trigger & hover recall cleanly if the page scrolls or resizes
   useEffect(() => {
-    if (!microTrigger) return;
-    const dismiss = () => setMicroTrigger(null);
+    if (!microTrigger && !hoverRecall) return;
+    const dismiss = () => {
+      setMicroTrigger(null);
+      setHoverRecall(null);
+    };
     window.addEventListener('scroll', dismiss, { passive: true });
     window.addEventListener('resize', dismiss, { passive: true });
     return () => {
       window.removeEventListener('scroll', dismiss);
       window.removeEventListener('resize', dismiss);
     };
-  }, [microTrigger]);
+  }, [microTrigger, hoverRecall]);
 
   const activePassage = useMemo(
     () => READING_PASSAGES.find((p) => p.id === activePassageId) || READING_PASSAGES[0],
     [activePassageId],
   );
   const isCustomMode = activePassageId === 'custom';
+
+  // Pre-tokenize highlighted paragraphs only when passage or active vocab changes (zero regex work on hover)
+  const tokenizedParagraphs = useMemo(() => {
+    return activePassage.paragraphs.map((para) => {
+      if (!activeVocabRegex) return [{ text: para, entry: null as VocabEntry | null }];
+      return para.split(activeVocabRegex).map((segment) => ({
+        text: segment,
+        entry: activeVocabMap.get(segment.toLowerCase()) || null,
+      }));
+    });
+  }, [activePassage.paragraphs, activeVocabMap, activeVocabRegex]);
 
   const clampAnchor = useCallback((rawX: number, rawY: number, originX?: number, originY?: number): PopoverAnchor => {
     const cardW = 396;
@@ -118,11 +189,13 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
 
         let text = '';
         let rect: DOMRect | null = null;
+        let containerFullText = '';
         if (targetEl instanceof HTMLTextAreaElement || targetEl instanceof HTMLInputElement) {
           const start = targetEl.selectionStart ?? 0;
           const end = targetEl.selectionEnd ?? 0;
           if (end > start) {
             text = targetEl.value.slice(start, end).trim();
+            containerFullText = targetEl.value;
           }
         } else {
           const sel = window.getSelection();
@@ -132,6 +205,12 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
           if (rawRect && (rawRect.width > 0 || rawRect.height > 0)) {
             rect = rawRect;
           }
+          const anchorNode = sel?.anchorNode;
+          const hostBlock =
+            anchorNode instanceof Element
+              ? anchorNode.closest('p, li, blockquote, article')
+              : anchorNode?.parentElement?.closest('p, li, blockquote, article');
+          containerFullText = hostBlock?.textContent || '';
         }
 
         if (!text) {
@@ -144,20 +223,26 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
           return;
         }
 
+        const contextSentence = extractContextSentence(containerFullText, text);
+        const sourceTitle = isCustomMode ? '自定义粘贴文本' : activePassage.title;
         const baseX = rect ? rect.left : clientX;
         const baseY = rect ? rect.bottom : clientY;
 
         if (config.triggerMode === 'instant') {
           setMicroTrigger(null);
-          onTriggerTranslate(text, clampAnchor(baseX, baseY, rect ? rect.left + rect.width / 2 : clientX, baseY));
+          onTriggerTranslate(
+            text,
+            clampAnchor(baseX, baseY, rect ? rect.left + rect.width / 2 : clientX, baseY),
+            { contextSentence, sourceTitle },
+          );
         } else {
           const triggerX = Math.max(16, Math.min(window.innerWidth - 52, (rect ? rect.right : clientX) + 8));
           const triggerY = Math.max(72, Math.min(window.innerHeight - 52, baseY + 6));
-          setMicroTrigger({ text, x: triggerX, y: triggerY });
+          setMicroTrigger({ text, x: triggerX, y: triggerY, contextSentence, sourceTitle });
         }
       }, 10);
     },
-    [clampAnchor, config.triggerMode, onTriggerTranslate],
+    [activePassage.title, clampAnchor, config.triggerMode, isCustomMode, onTriggerTranslate],
   );
 
   const handleCopyHistoryTranslation = useCallback(async (ts: number, text: string) => {
@@ -175,8 +260,14 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
     const el = firstParagraphRef.current || stageCardRef.current;
     const rect = el ? el.getBoundingClientRect() : { left: window.innerWidth / 2 - 190, bottom: 280 };
     const anchor = clampAnchor(rect.left + 24, Math.min(rect.bottom, window.innerHeight - 280));
-    onTriggerTranslate(targetText, anchor);
-  }, [activePassage.demoPhrase, clampAnchor, customText, isCustomMode, onTriggerTranslate]);
+    const contextSentence = isCustomMode
+      ? extractContextSentence(customText, targetText)
+      : extractContextSentence(activePassage.paragraphs.join(' '), targetText);
+    onTriggerTranslate(targetText, anchor, {
+      contextSentence,
+      sourceTitle: isCustomMode ? '自定义粘贴文本' : activePassage.title,
+    });
+  }, [activePassage.demoPhrase, activePassage.paragraphs, activePassage.title, clampAnchor, customText, isCustomMode, onTriggerTranslate]);
 
   const activeModelDisplay =
     config.provider === 'bing'
@@ -319,7 +410,10 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
           {/* Reading Body — Real mouse-selection zone */}
           <div
             onMouseUp={handleMouseUp}
-            onMouseDown={() => setMicroTrigger(null)}
+            onMouseDown={() => {
+              setMicroTrigger(null);
+              setHoverRecall(null);
+            }}
             className="px-6 py-8 md:px-10 md:py-10 cursor-text"
           >
             {isCustomMode ? (
@@ -353,13 +447,33 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
                   {activePassage.title}
                 </h2>
 
-                {activePassage.paragraphs.map((para, idx) => (
+                {tokenizedParagraphs.map((tokens, idx) => (
                   <p
                     key={idx}
                     ref={idx === 0 ? firstParagraphRef : undefined}
                     className="text-[16px] md:text-[17px] leading-[1.82] text-slate-700 dark:text-slate-200 tracking-[0.005em]"
                   >
-                    {para}
+                    {tokens.map((tok, segIdx) => {
+                      if (!tok.entry) return <React.Fragment key={segIdx}>{tok.text}</React.Fragment>;
+                      const matched = tok.entry;
+                      return (
+                        <span
+                          key={segIdx}
+                          onMouseEnter={(e) => {
+                            cancelHideRecall();
+                            const r = e.currentTarget.getBoundingClientRect();
+                            const x = Math.max(16, Math.min(window.innerWidth - 296, r.left + r.width / 2 - 138));
+                            const placement: 'above' | 'below' = r.top < 176 ? 'below' : 'above';
+                            const y = placement === 'above' ? r.top - 8 : r.bottom + 8;
+                            setHoverRecall({ entry: matched, x, y, placement });
+                          }}
+                          onMouseLeave={scheduleHideRecall}
+                          className="border-b-[1.5px] border-dashed border-sky-500/65 dark:border-sky-400/65 hover:bg-sky-500/[0.08] dark:hover:bg-sky-400/[0.12] rounded-[2px] transition-colors cursor-help"
+                        >
+                          {tok.text}
+                        </span>
+                      );
+                    })}
                   </p>
                 ))}
               </article>
@@ -505,6 +619,7 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
               onTriggerTranslate(
                 target.text,
                 clampAnchor(target.x - 160, target.y, target.x + 18, target.y + 18),
+                { contextSentence: target.contextSentence, sourceTitle: target.sourceTitle },
               );
             }}
             style={{ left: `${microTrigger.x}px`, top: `${microTrigger.y}px` }}
@@ -514,6 +629,69 @@ export const SelectionStage: React.FC<SelectionStageProps> = React.memo(({
           >
             <Languages className="w-4 h-4" strokeWidth={1.9} />
           </motion.button>
+        )}
+      </AnimatePresence>
+
+      {/* 0ms Hover Recall Mini-Card for Unmastered Vocabulary Words */}
+      <AnimatePresence>
+        {hoverRecall && (
+          <motion.div
+            initial={{ opacity: 0, y: hoverRecall.placement === 'above' ? 4 : -4, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: hoverRecall.placement === 'above' ? 2 : -2, scale: 0.98 }}
+            transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+            onMouseEnter={cancelHideRecall}
+            onMouseLeave={scheduleHideRecall}
+            style={{
+              left: `${hoverRecall.x}px`,
+              top: `${hoverRecall.y}px`,
+              ...(hoverRecall.placement === 'above' ? { transform: 'translateY(-100%)' } : {}),
+            }}
+            className="crystal-popover fixed z-40 w-[276px] rounded-2xl px-3.5 py-2.5 text-xs shadow-xl"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-baseline gap-1.5 flex-wrap">
+                  <span className="font-semibold text-[13px] text-slate-950 dark:text-white">
+                    {hoverRecall.entry.word}
+                  </span>
+                  {hoverRecall.entry.phoneticUs && (
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                      {hoverRecall.entry.phoneticUs}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-[12.5px] leading-snug text-slate-700 dark:text-slate-200">
+                  {hoverRecall.entry.translation}
+                </p>
+              </div>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const lang = /[\u4e00-\u9fff]/.test(hoverRecall.entry.word) ? 'zh-CN' : 'en-US';
+                    onSpeakText(hoverRecall.entry.word, lang, `recall-${hoverRecall.entry.id}`);
+                  }}
+                  title="朗读发音"
+                  className="w-6 h-6 rounded-lg inline-flex items-center justify-center text-slate-500 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:text-slate-400 dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09] cursor-pointer"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onMarkVocabMastered(hoverRecall.entry.id);
+                    setHoverRecall(null);
+                  }}
+                  title="标记已掌握（立即消除虚线）"
+                  className="inline-flex items-center gap-0.5 px-1.5 h-6 rounded-lg text-[11px] font-medium text-emerald-700 hover:bg-emerald-500/12 dark:text-emerald-400 dark:hover:bg-emerald-400/15 cursor-pointer whitespace-nowrap"
+                >
+                  <Check className="w-3 h-3" />
+                  <span>已掌握</span>
+                </button>
+              </div>
+            </div>
+          </motion.div>
         )}
       </AnimatePresence>
     </section>

@@ -858,7 +858,7 @@
     <div class="topbar-inner">
       <div class="brand-group">
         <span class="brand">Lumina 双语对照</span>
-        <span class="ver">v1.5.0</span>
+        <span class="ver">v1.6.1</span>
         <span id="docMetaChip" class="doc-meta-chip">支持拖拽 PDF · Word (.docx) · TXT</span>
       </div>
 
@@ -880,6 +880,21 @@
         </select>
         <button id="translateAllBtn" class="primary-btn" type="button" style="display:none">翻译全文 (0%)</button>
         <button id="popoutWinBtn" class="glass-btn" type="button" title="分离为可自由移动与调整大小的独立窗口">独立浮窗</button>
+        <button id="openVocabBtn" class="glass-btn" type="button" title="打开 Lumina 水晶单词本与复习卡片" style="display:inline-flex;align-items:center;gap:5px;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="rdrCrystalGrad" x1="6" y1="2" x2="18" y2="22" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#38BDF8" />
+                <stop offset="52%" stop-color="#3B82F6" />
+                <stop offset="100%" stop-color="#6366F1" />
+              </linearGradient>
+            </defs>
+            <path d="M12 2L17.8 7.3V16.7L12 22L6.2 16.7V7.3L12 2Z" fill="url(#rdrCrystalGrad)" />
+            <path d="M12 2L6.2 7.3L9.3 8.6L12 6.5V2Z" fill="#FFFFFF" fill-opacity="0.34" />
+            <path d="M12 6.5L14.7 8.6V15.4L12 17.4L9.3 15.4V8.6L12 6.5Z" fill="#FFFFFF" fill-opacity="0.28" />
+          </svg>
+          <span>单词本</span>
+        </button>
         <button id="openOptionsBtn" class="glass-btn" type="button" title="打开模型与语音设置">设置</button>
       </div>
     </div>

@@ -5,11 +5,15 @@ import { CrystalPopover, type PopoverAnchor } from './components/CrystalPopover'
 import { ElasticPillIndicator, useElasticPill } from './components/GlassMotionPrimitives';
 
 const preloadDocumentReader = () => import('./components/DocumentReader');
+const preloadVocabStudio = () => import('./components/VocabStudio');
 const preloadConfigStudio = () => import('./components/ConfigStudio');
 const preloadExtensionInspector = () => import('./components/ExtensionInspector');
 
 const DocumentReader = lazy(() =>
   preloadDocumentReader().then((m) => ({ default: m.DocumentReader })),
+);
+const VocabStudio = lazy(() =>
+  preloadVocabStudio().then((m) => ({ default: m.VocabStudio })),
 );
 const ConfigStudio = lazy(() =>
   preloadConfigStudio().then((m) => ({ default: m.ConfigStudio })),
@@ -27,6 +31,9 @@ import {
   type ProviderId,
   type ServerCapabilities,
   type TranslationResult,
+  type VocabEntry,
+  type VocabSrsGrade,
+  type VocabStatus,
   type WordInsightsResult,
 } from './types';
 import { segmentMixedBilingualText } from './lib/bilingualTts';
@@ -36,6 +43,16 @@ import {
   saveEtymologyExpandedPref,
   subscribeEtymologyExpandedPref,
 } from './lib/wordLookup';
+import {
+  STARTER_DEMO_VOCAB,
+  applyVocabSrsGrade,
+  isVocabEligible,
+  loadStudioVocab,
+  loadVocabHighlightEnabled,
+  normalizeVocabKey,
+  saveStudioVocab,
+  saveVocabHighlightEnabled,
+} from './lib/vocab';
 
 const MAX_CLIENT_AUDIO_CACHE = 30;
 const MAX_CLIENT_TRANSLATE_CACHE = 120;
@@ -204,13 +221,18 @@ function loadSavedDark(): boolean {
 export default function App() {
   const [config, setConfig] = useState<ExtensionConfig>(() => loadSavedConfig());
   const [isDark, setIsDark] = useState<boolean>(() => loadSavedDark());
-  const [activeNav, setActiveNav] = useState<'playground' | 'reader' | 'studio' | 'source'>('playground');
+  const [activeNav, setActiveNav] = useState<'playground' | 'reader' | 'vocab' | 'studio' | 'source'>('playground');
   const navTrackRef = useRef<HTMLElement | null>(null);
   const navPillRef = useElasticPill(navTrackRef, activeNav);
   const [capabilities, setCapabilities] = useState<ServerCapabilities | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [downloadToast, setDownloadToast] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
   const downloadToastTimerRef = useRef<number | null>(null);
+
+  // Plan A Crystal Vocabulary Book state (persisted locally)
+  const [vocabEntries, setVocabEntries] = useState<VocabEntry[]>(() => loadStudioVocab());
+  const [vocabHighlightEnabled, setVocabHighlightEnabled] = useState<boolean>(() => loadVocabHighlightEnabled());
+  const selectionMetaRef = useRef<{ contextSentence?: string; sourceTitle?: string }>({});
 
   // Popover state
   const [popoverOpen, setPopoverOpen] = useState(false);
@@ -250,6 +272,7 @@ export default function App() {
   const utterancesRef = useRef<SpeechSynthesisUtterance[]>([]);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const ttsSeqRef = useRef<number>(0);
+  const ttsDoneResolverRef = useRef<(() => void) | null>(null);
   const clientAudioCache = useRef<Map<string, { objectUrl: string; engine: string }>>(new Map());
   const [speakingRole, setSpeakingRole] = useState<'source' | 'target' | null>(null);
   const speakingRoleRef = useRef<'source' | 'target' | null>(null);
@@ -262,6 +285,14 @@ export default function App() {
   const [auditioningLang, setAuditioningLang] = useState<'en-us' | 'en-gb' | 'zh' | 'mix' | null>(null);
   const auditioningLangRef = useRef<'en-us' | 'en-gb' | 'zh' | 'mix' | null>(null);
   const [ttsEngineLabel, setTtsEngineLabel] = useState('微软语音 · Ava');
+
+  useEffect(() => {
+    saveStudioVocab(vocabEntries);
+  }, [vocabEntries]);
+
+  useEffect(() => {
+    saveVocabHighlightEnabled(vocabHighlightEnabled);
+  }, [vocabHighlightEnabled]);
 
   useEffect(() => {
     wordTrailRef.current = wordTrail;
@@ -336,7 +367,13 @@ export default function App() {
   // Zero-layout-thrash IntersectionObserver scroll-spy for header navigation (auto-binds lazy sections as they mount)
   useEffect(() => {
     if (typeof IntersectionObserver === 'undefined') return;
-    const ids: Array<'playground' | 'reader' | 'studio' | 'source'> = ['playground', 'reader', 'studio', 'source'];
+    const ids: Array<'playground' | 'reader' | 'vocab' | 'studio' | 'source'> = [
+      'playground',
+      'reader',
+      'vocab',
+      'studio',
+      'source',
+    ];
     const observed = new Set<HTMLElement>();
     const observer = new IntersectionObserver(
       (entries) => {
@@ -344,7 +381,7 @@ export default function App() {
           .filter((e) => e.isIntersecting)
           .sort((a, b) => b.intersectionRatio - a.intersectionRatio);
         if (visible[0]?.target?.id) {
-          setActiveNav(visible[0].target.id as 'playground' | 'reader' | 'studio' | 'source');
+          setActiveNav(visible[0].target.id as 'playground' | 'reader' | 'vocab' | 'studio' | 'source');
         }
       },
       { rootMargin: '-25% 0px -55% 0px', threshold: [0.05, 0.25, 0.5] },
@@ -459,6 +496,11 @@ export default function App() {
     setLoadingAccent(null);
     setSpeakingHistoryKey(null);
     setAuditioningLang(null);
+    if (ttsDoneResolverRef.current) {
+      const resolve = ttsDoneResolverRef.current;
+      ttsDoneResolverRef.current = null;
+      resolve();
+    }
   }, []);
 
   useEffect(() => {
@@ -721,11 +763,26 @@ export default function App() {
   );
 
   const handleTriggerTranslate = useCallback(
-    (text: string, anchor: PopoverAnchor) => {
+    (text: string, anchor: PopoverAnchor, meta?: { contextSentence?: string; sourceTitle?: string }) => {
+      selectionMetaRef.current = meta || {};
       wordTrailRef.current = [];
       setWordTrail([]);
       setPopoverAnchor(anchor);
       setPopoverOpen(true);
+      const key = normalizeVocabKey(text);
+      if (key && isVocabEligible(text)) {
+        setVocabEntries((prev) => {
+          const idx = prev.findIndex((e) => e.id === key);
+          if (idx === -1) return prev;
+          const next = [...prev];
+          next[idx] = {
+            ...next[idx],
+            lookupCount: (next[idx].lookupCount || 1) + 1,
+            updatedAt: Date.now(),
+          };
+          return next;
+        });
+      }
       runTranslation(text);
     },
     [runTranslation],
@@ -733,6 +790,7 @@ export default function App() {
 
   const handleReopenHistoryItem = useCallback(
     (item: TranslationResult, anchor: PopoverAnchor) => {
+      selectionMetaRef.current = {};
       wordTrailRef.current = [];
       setWordTrail([]);
       setPopoverAnchor(anchor);
@@ -751,6 +809,7 @@ export default function App() {
         accentRole?: 'en-US' | 'en-GB';
         historyKey?: string;
         auditionLang?: 'en-us' | 'en-gb' | 'zh' | 'mix';
+        awaitEnd?: boolean;
       },
     ) => {
       if (!text.trim()) return;
@@ -860,6 +919,12 @@ export default function App() {
           setSpeakingAccent(opts.accentRole);
         }
 
+        const playbackDone = opts.awaitEnd
+          ? new Promise<void>((resolve) => {
+              ttsDoneResolverRef.current = resolve;
+            })
+          : null;
+
         const retained: SpeechSynthesisUtterance[] = [];
         queue.forEach((seg, idx) => {
           const utterance = new SpeechSynthesisUtterance(seg.text);
@@ -879,6 +944,7 @@ export default function App() {
           window.speechSynthesis.speak(utterance);
         });
         utterancesRef.current = retained;
+        return playbackDone;
       };
 
       try {
@@ -910,7 +976,10 @@ export default function App() {
           if (seq !== ttsSeqRef.current) return;
           if (!res.ok || !data.audioContent) {
             if (res.status === 429 || data.fallbackToBrowserSpeech) {
-              speakWithBrowserFallback(data.quotaExceeded ? '系统语音（预览免费额度已满）' : '系统语音');
+              const fbDone = speakWithBrowserFallback(
+                data.quotaExceeded ? '系统语音（预览免费额度已满）' : '系统语音',
+              );
+              if (fbDone) await fbDone;
               return;
             }
             throw new Error(data.error || '语音合成失败');
@@ -969,18 +1038,26 @@ export default function App() {
           setSpeakingAccent(opts.accentRole);
         }
 
+        const playbackDone = opts.awaitEnd
+          ? new Promise<void>((resolve) => {
+              ttsDoneResolverRef.current = resolve;
+            })
+          : null;
+
         audio.onended = () => {
           if (seq === ttsSeqRef.current) stopAudio();
         };
         audio.onerror = () => {
           if (seq !== ttsSeqRef.current) return;
-          speakWithBrowserFallback('系统语音');
+          void speakWithBrowserFallback('系统语音');
         };
         await audio.play();
+        if (playbackDone) await playbackDone;
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
         if (seq !== ttsSeqRef.current) return;
-        speakWithBrowserFallback('系统语音');
+        const fbDone = speakWithBrowserFallback('系统语音');
+        if (fbDone) await fbDone;
       }
     },
     [
@@ -1034,7 +1111,7 @@ export default function App() {
 
     try {
       let verifiedBytes: Uint8Array<ArrayBuffer> | null = null;
-      let extVersion = '1.5.0';
+      let extVersion = '1.6.1';
       let verifiedCrc32 = '';
 
       // Primary path: direct binary download with client-side PK magic + EOCD + CRC-32 validation
@@ -1135,6 +1212,95 @@ export default function App() {
     },
     [playTtsAudio],
   );
+
+  const handleSpeakVocab = useCallback(
+    (text: string, lang: string, key?: string) =>
+      playTtsAudio(text, lang, { historyKey: key, awaitEnd: Boolean(key?.startsWith('vocab-loop-')) }),
+    [playTtsAudio],
+  );
+
+  const currentVocabEntry = useMemo(() => {
+    const key = normalizeVocabKey(sourceText);
+    if (!key) return null;
+    return vocabEntries.find((e) => e.id === key) || null;
+  }, [sourceText, vocabEntries]);
+
+  const handleToggleCurrentVocab = useCallback(() => {
+    const cleanWord = sourceText.trim().replace(/\s+/g, ' ');
+    if (!cleanWord || !isVocabEligible(cleanWord)) return;
+    const key = normalizeVocabKey(cleanWord);
+    setVocabEntries((prev) => {
+      const existing = prev.find((e) => e.id === key);
+      if (existing) {
+        return prev.filter((e) => e.id !== key);
+      }
+      const now = Date.now();
+      const entry: VocabEntry = {
+        id: key,
+        word: cleanWord,
+        translation: translatedText.trim() || cleanWord,
+        phoneticUs: wordInsights?.phoneticUs || undefined,
+        phoneticUk: wordInsights?.phoneticUk || undefined,
+        contextSentence: selectionMetaRef.current.contextSentence || undefined,
+        sourceTitle: selectionMetaRef.current.sourceTitle || 'Lumina 划词工作台',
+        etymologySummary: wordInsights?.etymology?.summary || undefined,
+        status: 'new',
+        lookupCount: 1,
+        reviewCount: 0,
+        nextReviewAt: now,
+        createdAt: now,
+        updatedAt: now,
+      };
+      return [entry, ...prev];
+    });
+  }, [sourceText, translatedText, wordInsights]);
+
+  const handleGradeVocab = useCallback((id: string, grade: VocabSrsGrade) => {
+    setVocabEntries((prev) => prev.map((e) => (e.id === id ? applyVocabSrsGrade(e, grade) : e)));
+  }, []);
+
+  const handleSetVocabStatus = useCallback((id: string, status: VocabStatus) => {
+    const now = Date.now();
+    setVocabEntries((prev) =>
+      prev.map((e) =>
+        e.id === id
+          ? {
+              ...e,
+              status,
+              nextReviewAt: status === 'mastered' ? now + 30 * 24 * 60 * 60 * 1000 : now,
+              updatedAt: now,
+            }
+          : e,
+      ),
+    );
+  }, []);
+
+  const handleDeleteVocab = useCallback((id: string) => {
+    setVocabEntries((prev) => prev.filter((e) => e.id !== id));
+  }, []);
+
+  const handleImportVocab = useCallback((incoming: VocabEntry[]) => {
+    setVocabEntries((prev) => {
+      const map = new Map<string, VocabEntry>();
+      for (const e of prev) map.set(e.id, e);
+      for (const item of incoming) {
+        map.set(item.id, item);
+      }
+      return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+    });
+    return incoming.length;
+  }, []);
+
+  const handleSeedStarterVocab = useCallback(() => {
+    setVocabEntries((prev) => {
+      const map = new Map<string, VocabEntry>();
+      for (const e of prev) map.set(e.id, e);
+      for (const item of STARTER_DEMO_VOCAB) {
+        if (!map.has(item.id)) map.set(item.id, item);
+      }
+      return Array.from(map.values());
+    });
+  }, []);
 
   const handleAuditionVoice = useCallback(
     (langKey: 'en-us' | 'en-gb' | 'zh' | 'mix', text: string, lang: string) =>
@@ -1251,6 +1417,7 @@ export default function App() {
               [
                 { id: 'playground', label: '划词体验' },
                 { id: 'reader', label: '文档对照' },
+                { id: 'vocab', label: '单词本' },
                 { id: 'studio', label: '模型与语音' },
                 { id: 'source', label: '扩展源码' },
               ] as const
@@ -1290,6 +1457,7 @@ export default function App() {
             [
               { id: 'playground', label: '划词体验' },
               { id: 'reader', label: '文档对照' },
+              { id: 'vocab', label: '单词本' },
               { id: 'studio', label: '模型与语音' },
               { id: 'source', label: '扩展源码' },
             ] as const
@@ -1323,6 +1491,9 @@ export default function App() {
           history={history}
           speakingHistoryKey={speakingHistoryKey}
           onSpeakText={handleSpeakHistory}
+          vocabEntries={vocabEntries}
+          vocabHighlightEnabled={vocabHighlightEnabled}
+          onMarkVocabMastered={(id) => handleSetVocabStatus(id, 'mastered')}
         />
 
         <Suspense
@@ -1338,6 +1509,30 @@ export default function App() {
             config={config}
             onConfigChange={handleConfigChange}
             onSpeakText={handleSpeakHistory}
+            speakingKey={speakingHistoryKey}
+          />
+        </Suspense>
+
+        <Suspense
+          fallback={
+            <section id="vocab" className="py-20 border-t border-slate-900/[0.06] dark:border-white/[0.08]">
+              <div className="mx-auto max-w-[1160px] px-6 lg:px-8">
+                <div className="crystal-panel rounded-[26px] h-[220px] crystal-shimmer" />
+              </div>
+            </section>
+          }
+        >
+          <VocabStudio
+            entries={vocabEntries}
+            highlightEnabled={vocabHighlightEnabled}
+            onToggleHighlight={() => setVocabHighlightEnabled((v) => !v)}
+            onGradeEntry={handleGradeVocab}
+            onSetStatus={handleSetVocabStatus}
+            onDeleteEntry={handleDeleteVocab}
+            onImportEntries={handleImportVocab}
+            onSeedStarterDemo={handleSeedStarterVocab}
+            onSpeakText={handleSpeakVocab}
+            onStopSpeech={stopAudio}
             speakingKey={speakingHistoryKey}
           />
         </Suspense>
@@ -1379,7 +1574,7 @@ export default function App() {
 
       <footer className="border-t border-slate-900/[0.06] dark:border-white/[0.08] py-8">
         <div className="mx-auto max-w-[1160px] px-6 lg:px-8 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <span>Lumina Translate v1.5.0 · Chrome Manifest V3 划词翻译扩展</span>
+          <span>Lumina Translate v1.6.1 · Chrome Manifest V3 划词翻译扩展</span>
           <span>DeepSeek · 有道 · 必应 · Google · Gemini · Qwen · 微软免费神经语音</span>
         </div>
       </footer>
@@ -1419,6 +1614,9 @@ export default function App() {
         onToggleEtymology={handleTogglePopoverEtymology}
         onSelectCognate={handleSelectPopoverCognate}
         onBackWordTrail={handleBackWordTrail}
+        vocabSaved={Boolean(currentVocabEntry)}
+        vocabLookupCount={currentVocabEntry?.lookupCount || 0}
+        onToggleVocab={handleToggleCurrentVocab}
       />
 
       {/* Verified ZIP Download Status Toast */}
