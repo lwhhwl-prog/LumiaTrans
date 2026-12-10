@@ -23,6 +23,12 @@
 import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
+import {
+  classifyToeicScenario,
+  TOEIC_SCENARIOS,
+  TOEIC_SCENARIO_ORDER,
+  type ToeicScenario,
+} from './toeic-scenarios.ts';
 import { DatabaseSync } from 'node:sqlite';
 
 const DB_PATH = path.resolve(process.cwd(), 'data', 'lumina-ecdict.sqlite');
@@ -687,7 +693,7 @@ async function main() {
       category: 'career',
       stageLabel: '职场 · 托业',
       description:
-        '一站式托业全量词库（约 6,000+ 词，覆盖 99% 真题文本）：前置 TOEIC 600 职场主题词与例句，分层衔接 TSL 1.2 托业高频、BSL 1.2 商务语料、BEC 职场进阶与 NGSL 1.2 通用核心。',
+        '一站式托业商务全量词库（6,421 词），按 13 大真实职场中文场景统一归类（日常办公与沟通、人事招聘与薪酬、财务会计与税务、市场营销与销售、合同谈判与法务、企业战略与项目、采购物流与供应链、生产制造与品控、信息技术与科技、商务差旅与交通、餐饮招待与会展、健康医疗与生活、职场通用高频词）。',
       sourceRef: 'TOEIC 600 + TSL 1.2 + BSL 1.2 + BEC 2/3 + NGSL 1.2 + ECDICT',
       sortOrder: 90,
     },
@@ -1259,6 +1265,43 @@ async function main() {
       ngslAdded,
       total: toeicCount,
     });
+
+    // Unify all preset-toeic chapters into 13 clean Chinese workplace scenarios
+    const toeicAllRows = db
+      .prepare(
+        `SELECT wbw.word, wbw.chapter, e.translation, e.definition
+         FROM wordbook_words wbw
+         LEFT JOIN words e ON e.word = wbw.word
+         WHERE wbw.book_id = 'preset-toeic'
+         ORDER BY wbw.order_index ASC, wbw.word ASC`,
+      )
+      .all() as Array<{
+      word: string;
+      chapter: string | null;
+      translation: string | null;
+      definition: string | null;
+    }>;
+    const toeicBuckets = new Map<ToeicScenario, string[]>();
+    for (const s of TOEIC_SCENARIOS) toeicBuckets.set(s, []);
+    for (const r of toeicAllRows) {
+      const scenario = classifyToeicScenario({
+        word: r.word,
+        legacyChapter: r.chapter,
+        translation: r.translation,
+        definition: r.definition,
+      });
+      toeicBuckets.get(scenario)!.push(r.word);
+    }
+    const updateToeicScenarioStmt = db.prepare(
+      `UPDATE wordbook_words SET chapter = ?, order_index = ? WHERE book_id = 'preset-toeic' AND word = ?`,
+    );
+    for (const s of TOEIC_SCENARIOS) {
+      const list = toeicBuckets.get(s)!;
+      const baseOrder = TOEIC_SCENARIO_ORDER[s] * 10000;
+      list.forEach((w, idx) => {
+        updateToeicScenarioStmt.run(s, baseOrder + idx + 1, w);
+      });
+    }
 
     // Global SQLite Dictionary Backfill from XDF TOEFL_3 + 张红岩《托福词以类记》
     // + Standalone Preset Wordbook: `preset-toefl-xdf` (新东方托福核心 · 词以类记)

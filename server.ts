@@ -4547,9 +4547,9 @@ async function startServer() {
     try {
       const manifestFile = await readExtensionFileCached('manifest.json');
       const m = JSON.parse(manifestFile.content) as { version?: string };
-      return m.version || '1.7.8';
+      return m.version || '1.7.10';
     } catch {
-      return '1.7.8';
+      return '1.7.10';
     }
   };
 

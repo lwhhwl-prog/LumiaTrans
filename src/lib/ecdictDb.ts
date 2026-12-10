@@ -796,9 +796,10 @@ class LocalEcdictSqlite {
 
     const chapterRows = this.db
       .prepare(
-        `SELECT DISTINCT chapter FROM wordbook_words
+        `SELECT chapter FROM wordbook_words
          WHERE book_id = ? AND chapter != ''
-         ORDER BY chapter ASC`,
+         GROUP BY chapter
+         ORDER BY MIN(order_index) ASC, chapter ASC`,
       )
       .all(bookId) as Array<{ chapter: string }>;
     const chapters = chapterRows.map((c) => c.chapter);
