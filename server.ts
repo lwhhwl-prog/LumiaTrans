@@ -87,10 +87,65 @@ let cachedOfflineVocabBundle: CachedOfflineVocabBundle | null = null;
 function getOfflineVocabPreparedZipEntries(): CachedOfflineVocabBundle {
   const db = getEcdictDb();
   const mtimeMs = db.getDbFileMtimeMs();
-  if (cachedOfflineVocabBundle && cachedOfflineVocabBundle.mtimeMs === mtimeMs) {
+  if (cachedOfflineVocabBundle && cachedOfflineVocabBundle.mtimeMs === mtimeMs && mtimeMs > 0) {
     return cachedOfflineVocabBundle;
   }
   const exported = db.exportChromeExtensionOfflineBundle();
+
+  // If the local full SQLite DB hasn't been built yet (e.g. fresh GitHub clone),
+  // fall back to the committed static extension dictionaries under chrome-extension/data/.
+  if (exported.stats.dictWordCount === 0) {
+    const staticWordbooksPath = path.join(EXTENSION_DIR, 'data', 'wordbooks.json');
+    const staticCoreDictPath = path.join(EXTENSION_DIR, 'data', 'ecdict-core.json');
+    if (fs.existsSync(staticWordbooksPath) && fs.existsSync(staticCoreDictPath)) {
+      const wbStat = fs.statSync(staticWordbooksPath);
+      const dictStat = fs.statSync(staticCoreDictPath);
+      const staticMtimeMs = Math.max(wbStat.mtimeMs, dictStat.mtimeMs);
+      if (cachedOfflineVocabBundle && cachedOfflineVocabBundle.mtimeMs === -staticMtimeMs) {
+        return cachedOfflineVocabBundle;
+      }
+      const wbBuf = fs.readFileSync(staticWordbooksPath);
+      const dictBuf = fs.readFileSync(staticCoreDictPath);
+      let bookCount = 0;
+      let mappingCount = 0;
+      let dictWordCount = 0;
+      let lemmaCount = 0;
+      try {
+        const wbParsed = JSON.parse(wbBuf.toString('utf-8')) as {
+          books?: Array<{ words?: unknown[] }>;
+        };
+        bookCount = wbParsed.books?.length || 0;
+        mappingCount = (wbParsed.books || []).reduce(
+          (sum, b) => sum + (Array.isArray(b.words) ? b.words.length : 0),
+          0,
+        );
+      } catch {
+        // ignore stats parse error
+      }
+      try {
+        const dictParsed = JSON.parse(dictBuf.toString('utf-8')) as {
+          words?: Record<string, unknown>;
+          lemmas?: Record<string, unknown>;
+        };
+        dictWordCount = dictParsed.words ? Object.keys(dictParsed.words).length : 0;
+        lemmaCount = dictParsed.lemmas ? Object.keys(dictParsed.lemmas).length : 0;
+      } catch {
+        // ignore stats parse error
+      }
+      const staticMtime = new Date(staticMtimeMs);
+      const entries: PreparedZipEntry[] = [
+        prepareZipEntry({ name: 'data/wordbooks.json', data: wbBuf, mtime: staticMtime }),
+        prepareZipEntry({ name: 'data/ecdict-core.json', data: dictBuf, mtime: staticMtime }),
+      ];
+      cachedOfflineVocabBundle = {
+        mtimeMs: -staticMtimeMs,
+        entries,
+        stats: { bookCount, mappingCount, dictWordCount, lemmaCount },
+      };
+      return cachedOfflineVocabBundle;
+    }
+  }
+
   const mtime = mtimeMs > 0 ? new Date(mtimeMs) : new Date();
   const entries: PreparedZipEntry[] = [
     prepareZipEntry({
@@ -4492,9 +4547,9 @@ async function startServer() {
     try {
       const manifestFile = await readExtensionFileCached('manifest.json');
       const m = JSON.parse(manifestFile.content) as { version?: string };
-      return m.version || '1.7.7';
+      return m.version || '1.7.8';
     } catch {
-      return '1.7.7';
+      return '1.7.8';
     }
   };
 

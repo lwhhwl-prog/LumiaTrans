@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Lumina Translate v1.7.7 — Offline Multi-Wordbook, Built-in ECDICT Dictionary & 4-Mode Study Workbench
+ * Lumina Translate v1.7.8 — Offline Multi-Wordbook, Built-in ECDICT Dictionary & 4-Mode Study Workbench
  * Loads bundled `data/wordbooks.json` (11 preset exam wordbooks, 54,840+ mappings incl. XDF TOEFL 词以类记 & TOEIC full)
  * and `data/ecdict-core.json` (38,600+ core ECDICT entries with 3,690+ mnemonics, 4,140+ bilingual examples & 58,153 lemmas)
  * directly from the extension package — 100% offline, instant pagination, 4-mode study & habit persistence.

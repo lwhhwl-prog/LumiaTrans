@@ -1248,7 +1248,7 @@ exportMdBtn.addEventListener('click', () => {
 exportJsonBtn.addEventListener('click', () => {
   if (entries.length === 0) return;
   const stamp = new Date().toISOString().slice(0, 10);
-  const payload = JSON.stringify({ version: '1.7.7', exportedAt: new Date().toISOString(), entries }, null, 2);
+  const payload = JSON.stringify({ version: '1.7.8', exportedAt: new Date().toISOString(), entries }, null, 2);
   downloadFile(`lumina-vocab-backup-${stamp}.json`, payload, 'application/json;charset=utf-8');
   showWhisper(`已备份 ${entries.length} 词 JSON`);
 });

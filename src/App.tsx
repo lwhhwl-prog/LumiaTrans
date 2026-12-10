@@ -1550,7 +1550,7 @@ export default function App() {
 
     try {
       let verifiedBytes: Uint8Array<ArrayBuffer> | null = null;
-      let extVersion = '1.7.7';
+      let extVersion = '1.7.8';
       let verifiedCrc32 = '';
       let bundledBooks = 0;
       let bundledWords = 0;
@@ -2618,7 +2618,7 @@ export default function App() {
 
       <footer className="border-t border-slate-900/[0.06] dark:border-white/[0.08] py-8">
         <div className="mx-auto max-w-[1160px] px-6 lg:px-8 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <span>Lumina Translate v1.7.7 · Chrome Manifest V3 划词翻译扩展</span>
+          <span>Lumina Translate v1.7.8 · Chrome Manifest V3 划词翻译扩展</span>
           <span>DeepSeek · 有道 · 必应 · Google · Gemini · Qwen · 微软免费神经语音</span>
         </div>
       </footer>
