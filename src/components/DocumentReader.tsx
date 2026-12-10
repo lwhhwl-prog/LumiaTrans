@@ -4,6 +4,8 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   BookOpen,
+  Check,
+  ChevronDown,
   Download,
   FileText,
   FileUp,
@@ -33,8 +35,11 @@ import {
   subscribeEtymologyExpandedPref,
 } from '../lib/wordLookup';
 import { PhoneticAccentStrip, WordEtymologyBlock } from './WordEtymologyBlock';
+import { CrystalBookmarkIcon } from './CrystalBookmarkIcon';
 import { BorderBeamOverlay, SpotlightOverlay, useSpotlightPointer } from './GlassMotionPrimitives';
-import type { ExtensionConfig, ProviderId, WordEtymology } from '../types';
+import { formatEtymologyForVocab, hasCjk, isEnglishVocabTerm, normalizeVocabKey } from '../lib/vocab';
+import { parseEcdictTags, type WordbookSummary } from '../lib/vocabPrefs';
+import type { ExtensionConfig, ProviderId, WordDictBadgeInfo, WordEtymology } from '../types';
 
 interface DeepExplainResult {
   word: string;
@@ -45,6 +50,7 @@ interface DeepExplainResult {
   lookupWord?: string;
   etymologyEligible?: boolean;
   etymology?: WordEtymology | null;
+  dictInfo?: WordDictBadgeInfo | null;
   partOfSpeech: string;
   contextualMeaning: string;
   nuance: string;
@@ -79,11 +85,33 @@ interface ExplainCardState {
   data: DeepExplainResult | null;
 }
 
+export interface ReaderVocabSavePayload {
+  word: string;
+  translation: string;
+  phoneticUs?: string;
+  phoneticUk?: string;
+  etymologySummary?: string;
+  etymologyMnemonic?: string;
+  contextSentence?: string;
+  contextSentenceZh?: string;
+  sourceTitle?: string;
+  tags?: string[];
+}
+
 interface DocumentReaderProps {
   config: ExtensionConfig;
   onConfigChange: (patch: Partial<ExtensionConfig>) => void;
   onSpeakText: (text: string, lang: string, key?: string) => void;
   speakingKey: string | null;
+  vocabSavedIds?: Set<string>;
+  wordbooks?: WordbookSummary[];
+  onToggleVocabEntry?: (
+    payload: ReaderVocabSavePayload,
+    targetBookId?: string,
+    isCurrentlyInBook?: boolean,
+  ) => void;
+  onRecordReaderLookup?: (word: string) => void;
+  onInspectInDict?: (word: string) => void;
 }
 
 const SAMPLE_DOC_TEXT = `Clear Reading Interfaces and Bilingual Speech Synthesis
@@ -325,7 +353,15 @@ export const DocumentReader = React.memo(function DocumentReader({
   onConfigChange,
   onSpeakText,
   speakingKey,
+  vocabSavedIds,
+  wordbooks = [],
+  onToggleVocabEntry,
+  onRecordReaderLookup,
+  onInspectInDict,
 }: DocumentReaderProps) {
+  const [readerBookMenuOpen, setReaderBookMenuOpen] = useState(false);
+  const readerBookMenuRef = useRef<HTMLDivElement | null>(null);
+  const lastRecordedLookupRef = useRef<string>('');
   const [doc, setDoc] = useState<ParsedDocument | null>(null);
   const [parsing, setParsing] = useState(false);
   const [parseProgress, setParseProgress] = useState('');
@@ -453,6 +489,149 @@ export const DocumentReader = React.memo(function DocumentReader({
     });
   }, []);
 
+  const readerExplainVocabCandidate = useMemo<ReaderVocabSavePayload | null>(() => {
+    if (!explainCard.open || !explainCard.data) return null;
+    const d = explainCard.data;
+    const candidates = [d.lookupWord, d.word, d.alignedSpan, explainCard.selectedText]
+      .map((v) => String(v || '').trim())
+      .filter(Boolean);
+    const englishWord = candidates.find((c) => isEnglishVocabTerm(c)) || '';
+    if (!englishWord) return null;
+
+    let translation = (d.contextualMeaning || '').trim();
+    if (!translation || normalizeVocabKey(translation) === normalizeVocabKey(englishWord)) {
+      const zhFallback = [explainCard.selectedText, d.alignedSpan, d.word]
+        .map((v) => String(v || '').trim())
+        .find((v) => v && hasCjk(v));
+      translation = zhFallback || '';
+    }
+
+    const formattedEtym = formatEtymologyForVocab(d.etymology);
+    const sentenceA = (explainCard.sentenceText || '').trim();
+    const sentenceB = (explainCard.pairedSentenceText || '').trim();
+    let contextSentence = '';
+    let contextSentenceZh = '';
+    if (sentenceA && !hasCjk(sentenceA) && /[A-Za-z]/.test(sentenceA)) {
+      contextSentence = sentenceA;
+      if (sentenceB && hasCjk(sentenceB)) contextSentenceZh = sentenceB;
+    } else if (sentenceB && !hasCjk(sentenceB) && /[A-Za-z]/.test(sentenceB)) {
+      contextSentence = sentenceB;
+      if (sentenceA && hasCjk(sentenceA)) contextSentenceZh = sentenceA;
+    }
+    if (!contextSentence && d.examples?.[0]?.en) {
+      contextSentence = d.examples[0].en.trim();
+      if (d.examples[0].zh) contextSentenceZh = d.examples[0].zh.trim();
+    }
+
+    const canonicalWord = d.dictInfo?.canonicalWord || englishWord;
+
+    return {
+      word: canonicalWord,
+      translation,
+      phoneticUs: d.phoneticUs || undefined,
+      phoneticUk: d.phoneticUk || undefined,
+      etymologySummary: formattedEtym.summary,
+      etymologyMnemonic: formattedEtym.mnemonic,
+      contextSentence: contextSentence.slice(0, 260) || undefined,
+      contextSentenceZh: contextSentenceZh.slice(0, 260) || undefined,
+      sourceTitle: doc?.fileName || '双语文档阅读器',
+      tags: ['文档精读'],
+    };
+  }, [doc?.fileName, explainCard.data, explainCard.open, explainCard.pairedSentenceText, explainCard.selectedText, explainCard.sentenceText]);
+
+  const isExplainWordSaved = useMemo(() => {
+    if (!readerExplainVocabCandidate || !vocabSavedIds) return false;
+    const key = normalizeVocabKey(readerExplainVocabCandidate.word);
+    return (
+      vocabSavedIds.has(key) ||
+      Boolean(explainCard.data?.dictInfo?.inBooks && explainCard.data.dictInfo.inBooks.length > 0)
+    );
+  }, [explainCard.data?.dictInfo?.inBooks, readerExplainVocabCandidate, vocabSavedIds]);
+
+  const handleReaderBookToggle = useCallback(
+    (targetBookId = 'my-favorites') => {
+      if (!readerExplainVocabCandidate || !onToggleVocabEntry) return;
+      const key = normalizeVocabKey(readerExplainVocabCandidate.word);
+      const memberIds = explainCard.data?.dictInfo?.inBooks?.map((b) => b.id) || [];
+      const isCurrentlyInTarget =
+        memberIds.includes(targetBookId) ||
+        (targetBookId === 'my-favorites' && Boolean(vocabSavedIds?.has(key)));
+      const bookMeta = wordbooks.find((b) => b.id === targetBookId);
+
+      // Optimistically keep explainCard.data.dictInfo.inBooks synchronized
+      setExplainCard((prev) => {
+        if (!prev.data?.dictInfo) return prev;
+        const nextBooks = isCurrentlyInTarget
+          ? prev.data.dictInfo.inBooks.filter((b) => b.id !== targetBookId)
+          : prev.data.dictInfo.inBooks.some((b) => b.id === targetBookId)
+            ? prev.data.dictInfo.inBooks
+            : [
+                ...prev.data.dictInfo.inBooks,
+                {
+                  id: targetBookId,
+                  name: bookMeta?.name || '我的生词本',
+                  status: 'new' as const,
+                  lookupCount: 1,
+                },
+              ];
+        return {
+          ...prev,
+          data: {
+            ...prev.data,
+            dictInfo: {
+              ...prev.data.dictInfo,
+              inBooks: nextBooks,
+            },
+          },
+        };
+      });
+
+      onToggleVocabEntry(readerExplainVocabCandidate, targetBookId, isCurrentlyInTarget);
+    },
+    [explainCard.data?.dictInfo, onToggleVocabEntry, readerExplainVocabCandidate, vocabSavedIds, wordbooks],
+  );
+
+  // Trigger reading-lookup SRS feedback when reader explains an English word
+  useEffect(() => {
+    if (!explainCard.open || !readerExplainVocabCandidate?.word || !onRecordReaderLookup) return;
+    const key = `${explainCard.sentenceId}:${readerExplainVocabCandidate.word.toLowerCase()}`;
+    if (lastRecordedLookupRef.current === key) return;
+    lastRecordedLookupRef.current = key;
+    onRecordReaderLookup(readerExplainVocabCandidate.word);
+  }, [explainCard.open, explainCard.sentenceId, onRecordReaderLookup, readerExplainVocabCandidate?.word]);
+
+  useEffect(() => {
+    if (!explainCard.open) {
+      setReaderBookMenuOpen(false);
+      lastRecordedLookupRef.current = '';
+    }
+  }, [explainCard.open]);
+
+  useEffect(() => {
+    if (!readerBookMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (readerBookMenuRef.current && !readerBookMenuRef.current.contains(e.target as Node)) {
+        setReaderBookMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  }, [readerBookMenuOpen]);
+
+  useEffect(() => {
+    if (!explainCard.open || !readerExplainVocabCandidate || !onToggleVocabEntry) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 's' || e.key === 'S')) {
+        e.preventDefault();
+        handleReaderBookToggle('my-favorites');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [explainCard.open, handleReaderBookToggle, onToggleVocabEntry, readerExplainVocabCandidate]);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const readerPanelRef = useRef<HTMLDivElement | null>(null);
@@ -494,6 +673,10 @@ export const DocumentReader = React.memo(function DocumentReader({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && explainCard.open) {
+        if (readerBookMenuOpen) {
+          setReaderBookMenuOpen(false);
+          return;
+        }
         setExplainCard((prev) => ({ ...prev, open: false }));
         return;
       }
@@ -507,7 +690,7 @@ export const DocumentReader = React.memo(function DocumentReader({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [doc, explainCard.open]);
+  }, [doc, explainCard.open, readerBookMenuOpen]);
 
   // Zero-re-render O(1) row-scoped bidirectional hover highlight across both columns
   const clearHoverHighlight = useCallback(() => {
@@ -2047,6 +2230,68 @@ export const DocumentReader = React.memo(function DocumentReader({
               )}
             </div>
             <div className="flex items-center gap-1 shrink-0">
+              {readerExplainVocabCandidate && onToggleVocabEntry && (
+                <div ref={readerBookMenuRef} className="relative inline-flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => handleReaderBookToggle('my-favorites')}
+                    title={isExplainWordSaved ? '已收入单词本（点击切换「我的生词本」 · 快捷键 S）' : '收入单词本并关联当前文档（快捷键 S）'}
+                    aria-label={isExplainWordSaved ? '已收入单词本' : '收入单词本'}
+                    className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors cursor-pointer ${
+                      isExplainWordSaved
+                        ? 'bg-sky-500/[0.12] dark:bg-sky-400/[0.18] ring-1 ring-sky-500/25'
+                        : 'text-slate-400 hover:text-[#0071e3] hover:bg-slate-900/[0.06] dark:hover:text-[#60aeff] dark:hover:bg-white/[0.1]'
+                    }`}
+                  >
+                    <CrystalBookmarkIcon filled={isExplainWordSaved} className="w-4 h-4" />
+                  </button>
+                  {wordbooks.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setReaderBookMenuOpen((v) => !v)}
+                      title="选择收藏到指定单词本"
+                      aria-label="选择收藏到指定单词本"
+                      className="w-4 h-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-[#0071e3] hover:bg-slate-900/[0.06] dark:hover:text-[#60aeff] dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
+                    >
+                      <ChevronDown className={`w-3 h-3 transition-transform ${readerBookMenuOpen ? 'rotate-180' : ''}`} />
+                    </button>
+                  )}
+                  {readerBookMenuOpen && wordbooks.length > 0 && (
+                    <div className="crystal-popover absolute right-0 top-8 z-40 w-52 rounded-2xl p-2 text-[12px]">
+                      <div className="px-2 py-1 text-[10.5px] font-medium text-slate-400 dark:text-slate-500">
+                        收藏到单词本
+                      </div>
+                      <div className="max-h-48 overflow-y-auto crystal-scroll divide-y divide-slate-900/[0.05] dark:divide-white/[0.06]">
+                        {wordbooks.map((book) => {
+                          const memberIds = explainCard.data?.dictInfo?.inBooks?.map((b) => b.id) || [];
+                          const key = normalizeVocabKey(readerExplainVocabCandidate.word);
+                          const isInBook =
+                            memberIds.includes(book.id) ||
+                            (book.id === 'my-favorites' && Boolean(vocabSavedIds?.has(key)));
+                          return (
+                            <button
+                              key={book.id}
+                              type="button"
+                              onClick={() => {
+                                handleReaderBookToggle(book.id);
+                                setReaderBookMenuOpen(false);
+                              }}
+                              className="w-full px-2 py-1.5 flex items-center justify-between gap-2 text-left rounded-lg hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+                            >
+                              <span className="truncate text-slate-700 dark:text-slate-200">{book.name}</span>
+                              {isInBook ? (
+                                <Check className="w-3.5 h-3.5 text-[#0071e3] dark:text-[#60aeff] shrink-0" />
+                              ) : (
+                                <span className="text-[10.5px] text-slate-400 shrink-0 tabular-nums">{book.totalCount}</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
               <a
                 href={`https://dict.youdao.com/w/${encodeURIComponent(
                   explainCard.data?.lookupWord || explainCard.data?.alignedSpan || explainCard.selectedText,
@@ -2130,6 +2375,51 @@ export const DocumentReader = React.memo(function DocumentReader({
 
                 return (
                   <>
+                    {/* Quiet unboxed SQLite ECDICT dictionary metadata strip */}
+                    {d.dictInfo && (() => {
+                      const di = d.dictInfo;
+                      const tags = parseEcdictTags(di.tag);
+                      const parts: string[] = [];
+                      if (di.matchedViaLemma) parts.push(`原形 ${di.canonicalWord}`);
+                      if (tags.length > 0) parts.push(tags.slice(0, 4).map((t) => t.label).join(' / '));
+                      if (di.collins && di.collins > 0) parts.push(`柯林斯 ${'★'.repeat(Math.min(5, di.collins))}`);
+                      if (di.oxford === 1) parts.push('牛津 3000');
+                      const hasBooks = di.inBooks && di.inBooks.length > 0;
+                      if (parts.length === 0 && !hasBooks) return null;
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          <div className="flex flex-wrap items-center gap-x-1.5 min-w-0">
+                            {parts.map((p, i) => (
+                              <React.Fragment key={i}>
+                                {i > 0 && <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>}
+                                <span className={p.startsWith('原形 ') ? 'text-[#0071e3] dark:text-[#60aeff] font-medium' : ''}>
+                                  {p}
+                                </span>
+                              </React.Fragment>
+                            ))}
+                            {hasBooks && (
+                              <>
+                                {parts.length > 0 && <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>}
+                                <span className="text-emerald-700 dark:text-emerald-400">
+                                  已收录：{di.inBooks.slice(0, 2).map((b) => b.name).join(' / ')}
+                                  {di.inBooks.length > 2 ? ` 等 ${di.inBooks.length} 本` : ''}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          {onInspectInDict && (
+                            <button
+                              type="button"
+                              onClick={() => onInspectInDict(di.canonicalWord)}
+                              className="text-[#0071e3] dark:text-[#60aeff] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              词典详情 →
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     {/* Top Expression + US-first Clickable Dual Phonetics */}
                     {(d.alignedSpan || hasDualPhonetics) && (
                       <div className="liquid-well rounded-xl px-3 py-2 space-y-1.5">

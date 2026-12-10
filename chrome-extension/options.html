@@ -623,7 +623,7 @@
 <body>
   <div class="wrap">
     <header>
-      <h1>Lumina 设置 <span style="font-size:13px;font-weight:500;color:var(--muted);margin-left:6px;font-variant-numeric:tabular-nums;">v1.6.1</span></h1>
+      <h1>Lumina 设置 <span style="font-size:13px;font-weight:500;color:var(--muted);margin-left:6px;font-variant-numeric:tabular-nums;">v1.7.7</span></h1>
       <p>完整配置 2 组免 Key 免费引擎（必应 / Google）、Gemini / DeepSeek / Qwen 大模型、有道翻译（应用 ID / 应用密钥），以及默认免 Key 的微软 Edge 神经语音、Google Cloud TTS / Gemini-TTS 多语朗读。所有密钥仅保存在本机 Chrome 扩展存储中，直连官方接口。</p>
     </header>
 
@@ -689,6 +689,11 @@
             <option value="light">浅色</option>
             <option value="dark">深色</option>
           </select>
+        </div>
+        <div class="field">
+          <label for="popoverFontSize">划词弹窗字体大小：<strong id="popoverFontSizeVal">14 px</strong></label>
+          <input id="popoverFontSize" type="range" min="12" max="20" step="1" value="14" />
+          <span class="hint">12px（紧凑）~ 20px（大字），调节划词窗口内的原文、释义、词根与例句字号。</span>
         </div>
       </div>
 

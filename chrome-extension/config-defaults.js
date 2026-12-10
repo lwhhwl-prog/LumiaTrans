@@ -5,6 +5,7 @@ const LUMINA_DEFAULTS = {
   style: 'natural',
   triggerMode: 'icon', // 'icon' | 'instant' | 'alt'
   theme: 'adaptive',   // 'light' | 'dark' | 'adaptive'
+  popoverFontSize: 14, // 12 - 20 px
   deepseekThinking: 'disabled', // 'disabled' | 'low' | 'high' | 'max'
   qwenThinking: 'disabled', // 'disabled' | 'enabled'
   models: {

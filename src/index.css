@@ -831,6 +831,113 @@
   min-height: 0;
 }
 
+/* ============================================================================
+   Apple Liquid Glass Strict 2-Tier Button System
+   - Tier 1: .lg-btn-primary (max 1 per toolbar — translucent Apple Blue)
+   - Tier 2: .lg-btn-glass   (all secondary actions — unified frosted glass)
+   ============================================================================ */
+.lg-btn-primary,
+.lg-btn-glass {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 12px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    background 160ms ease,
+    box-shadow 160ms ease,
+    border-color 160ms ease,
+    opacity 150ms ease;
+}
+
+.lg-btn-primary:active:not(:disabled),
+.lg-btn-glass:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.lg-btn-primary:disabled,
+.lg-btn-glass:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.lg-btn-primary {
+  color: #ffffff;
+  background: linear-gradient(180deg, rgba(16, 132, 255, 0.94) 0%, rgba(0, 113, 227, 0.96) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    inset 0 -1px 0 rgba(0, 64, 148, 0.24),
+    0 6px 18px -6px rgba(0, 113, 227, 0.48),
+    0 1px 2px rgba(0, 56, 130, 0.16);
+}
+
+.lg-btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, rgba(28, 142, 255, 0.96) 0%, rgba(0, 120, 240, 0.98) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.5),
+    0 8px 22px -6px rgba(0, 113, 227, 0.56),
+    0 2px 4px rgba(0, 56, 130, 0.18);
+}
+
+.lg-btn-glass {
+  color: #1e293b;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.78) 0%, rgba(244, 248, 255, 0.62) 100%);
+  backdrop-filter: blur(18px) saturate(185%);
+  -webkit-backdrop-filter: blur(18px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 1px 2px rgba(15, 23, 42, 0.06),
+    0 0 0 0.5px rgba(15, 23, 42, 0.08);
+}
+
+.lg-btn-glass:hover:not(:disabled) {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, rgba(248, 251, 255, 0.8) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 4px 12px -4px rgba(15, 23, 42, 0.12),
+    0 0 0 0.5px rgba(15, 23, 42, 0.1);
+}
+
+.lg-btn-glass.is-active {
+  color: #0066cc;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 0 0 1.5px rgba(0, 113, 227, 0.38),
+    0 4px 12px -4px rgba(0, 113, 227, 0.18);
+}
+
+.dark .lg-btn-glass {
+  color: #e2e8f0;
+  background: linear-gradient(180deg, rgba(40, 50, 72, 0.72) 0%, rgba(26, 33, 48, 0.62) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 2px 8px -2px rgba(0, 0, 0, 0.45);
+}
+
+.dark .lg-btn-glass:hover:not(:disabled) {
+  background: linear-gradient(180deg, rgba(50, 62, 88, 0.82) 0%, rgba(34, 43, 62, 0.74) 100%);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.dark .lg-btn-glass.is-active {
+  color: #7cc0ff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 0 0 1.5px rgba(78, 165, 255, 0.48),
+    0 4px 14px -4px rgba(78, 165, 255, 0.24);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .voice-bar,
   .crystal-shimmer::after,

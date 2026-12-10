@@ -20,6 +20,7 @@ import {
   normalizeEdgeVoice,
   synthesizeWithEdgeTtsNode,
 } from './src/lib/edgeTts';
+import { getEcdictDb, normalizeDictWord } from './src/lib/ecdictDb';
 
 const PORT = 3000;
 const EXTENSION_DIR = path.resolve(process.cwd(), 'chrome-extension');
@@ -38,6 +39,7 @@ const ALLOWED_EXTENSION_FILES = [
   'reader.js',
   'vocab.html',
   'vocab.js',
+  'offline-library.js',
   'options.html',
   'options.js',
   'README.md',
@@ -68,6 +70,42 @@ async function getVendorPreparedZipEntries(): Promise<PreparedZipEntry[]> {
   );
   cachedVendorZipEntries = loaded;
   return loaded;
+}
+
+interface CachedOfflineVocabBundle {
+  mtimeMs: number;
+  entries: PreparedZipEntry[];
+  stats: {
+    bookCount: number;
+    mappingCount: number;
+    dictWordCount: number;
+    lemmaCount: number;
+  };
+}
+
+let cachedOfflineVocabBundle: CachedOfflineVocabBundle | null = null;
+function getOfflineVocabPreparedZipEntries(): CachedOfflineVocabBundle {
+  const db = getEcdictDb();
+  const mtimeMs = db.getDbFileMtimeMs();
+  if (cachedOfflineVocabBundle && cachedOfflineVocabBundle.mtimeMs === mtimeMs) {
+    return cachedOfflineVocabBundle;
+  }
+  const exported = db.exportChromeExtensionOfflineBundle();
+  const mtime = mtimeMs > 0 ? new Date(mtimeMs) : new Date();
+  const entries: PreparedZipEntry[] = [
+    prepareZipEntry({
+      name: 'data/wordbooks.json',
+      data: Buffer.from(exported.wordbooksJson, 'utf-8'),
+      mtime,
+    }),
+    prepareZipEntry({
+      name: 'data/ecdict-core.json',
+      data: Buffer.from(exported.ecdictCoreJson, 'utf-8'),
+      mtime,
+    }),
+  ];
+  cachedOfflineVocabBundle = { mtimeMs, entries, stats: exported.stats };
+  return cachedOfflineVocabBundle;
 }
 
 type ServerProvider = 'gemini' | 'deepseek' | 'qwen' | 'youdao' | 'bing' | 'google';
@@ -775,8 +813,16 @@ interface DeepExplainPayload {
 
 const explainCache = new LruCache<DeepExplainPayload>(80, 30 * 60_000);
 const inFlightExplain = new Map<string, Promise<DeepExplainPayload>>();
-const wordPhoneticCache = new LruCache<{ phoneticUk: string; phoneticUs: string }>(600, 24 * 60 * 60_000);
-const inFlightWordPhonetic = new Map<string, Promise<{ phoneticUk: string; phoneticUs: string }>>();
+interface WordDictionaryMeta {
+  phoneticUk: string;
+  phoneticUs: string;
+  quickTranslation: string;
+  exampleSentence: string;
+  exampleSentenceZh: string;
+}
+
+const wordPhoneticCache = new LruCache<WordDictionaryMeta>(600, 24 * 60 * 60_000);
+const inFlightWordPhonetic = new Map<string, Promise<WordDictionaryMeta>>();
 const wordEtymologyCache = new LruCache<WordEtymologyPayload>(400, 24 * 60 * 60_000);
 const inFlightWordEtymology = new Map<string, Promise<WordEtymologyPayload>>();
 
@@ -805,8 +851,8 @@ function normalizePhoneticSlash(raw: unknown): string {
   return `/${inner}/`;
 }
 
-async function fetchDualPhonetics(word: string): Promise<{ phoneticUk: string; phoneticUs: string }> {
-  const key = word.toLowerCase();
+async function fetchDualPhonetics(word: string): Promise<WordDictionaryMeta> {
+  const key = word.trim().replace(/\s+/g, ' ').toLowerCase();
   const cached = wordPhoneticCache.get(key);
   if (cached) return cached;
   const existing = inFlightWordPhonetic.get(key);
@@ -815,8 +861,11 @@ async function fetchDualPhonetics(word: string): Promise<{ phoneticUk: string; p
   const task = (async () => {
     let phoneticUk = '';
     let phoneticUs = '';
+    let quickTranslation = '';
+    let exampleSentence = '';
+    let exampleSentenceZh = '';
 
-    // 1. Primary: Youdao public dictionary JSON API (fast, domestic-friendly, 0 key, 0 AI tokens)
+    // 1. Primary: Youdao public dictionary JSON API (supports both single words & English phrases, 0 key, 0 AI tokens)
     try {
       const ydUrl = `https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q=${encodeURIComponent(key)}&le=en`;
       const resp = await fetchWithTimeout(
@@ -825,28 +874,89 @@ async function fetchDualPhonetics(word: string): Promise<{ phoneticUk: string; p
           method: 'GET',
           headers: {
             Accept: 'application/json',
-            'User-Agent': 'Mozilla/5.0 (compatible; LuminaTranslate/1.5)',
+            'User-Agent': 'Mozilla/5.0 (compatible; LuminaTranslate/1.6)',
           },
         },
         2800,
       );
       if (resp.ok) {
         const data = (await resp.json()) as {
-          ec?: { word?: { ukphone?: string; usphone?: string; phone?: string } | Array<{ ukphone?: string; usphone?: string; phone?: string }> };
+          ec?: {
+            word?:
+              | {
+                  ukphone?: string;
+                  usphone?: string;
+                  phone?: string;
+                  trs?: Array<{
+                    pos?: string;
+                    tran?: string;
+                    tr?: Array<{ l?: { i?: string[] } }>;
+                  }>;
+                }
+              | Array<{
+                  ukphone?: string;
+                  usphone?: string;
+                  phone?: string;
+                  trs?: Array<{
+                    pos?: string;
+                    tran?: string;
+                    tr?: Array<{ l?: { i?: string[] } }>;
+                  }>;
+                }>;
+          };
           simple?: { word?: Array<{ ukphone?: string; usphone?: string; phone?: string }> };
+          blng_sents_part?: {
+            'sentence-pair'?: Array<{
+              sentence?: string;
+              'sentence-eng'?: string;
+              'sentence-translation'?: string;
+            }>;
+          };
         };
         const ecWordRaw = data?.ec?.word;
         const ecWord = Array.isArray(ecWordRaw) ? ecWordRaw[0] : ecWordRaw;
         const simpleWord = Array.isArray(data?.simple?.word) ? data.simple.word[0] : undefined;
         phoneticUk = normalizePhoneticSlash(ecWord?.ukphone || simpleWord?.ukphone || ecWord?.phone || '');
         phoneticUs = normalizePhoneticSlash(ecWord?.usphone || simpleWord?.usphone || ecWord?.phone || '');
+
+        if (Array.isArray(ecWord?.trs)) {
+          const defs: string[] = [];
+          for (const item of ecWord.trs.slice(0, 2)) {
+            if (item?.tran) {
+              const pos = item.pos ? `${item.pos} ` : '';
+              defs.push(`${pos}${item.tran}`.trim());
+            } else if (Array.isArray(item?.tr)) {
+              const txt = item.tr[0]?.l?.i?.[0];
+              if (txt) defs.push(String(txt).trim());
+            }
+          }
+          quickTranslation = defs.filter(Boolean).join('；').slice(0, 240);
+        }
+
+        const pair = data?.blng_sents_part?.['sentence-pair']?.[0];
+        const rawSent = pair?.sentence || pair?.['sentence-eng'] || '';
+        const rawSentZh = pair?.['sentence-translation'] || '';
+        if (rawSent) {
+          exampleSentence = String(rawSent)
+            .replace(/<[^>]+>/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 260);
+        }
+        if (rawSentZh) {
+          exampleSentenceZh = String(rawSentZh)
+            .replace(/<[^>]+>/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 260);
+        }
       }
     } catch {
       // fall through to secondary dictionary
     }
 
-    // 2. Secondary fallback: Free Dictionary API (0 key, 0 AI tokens)
-    if (!phoneticUk || !phoneticUs) {
+    // 2. Secondary fallback: Free Dictionary API (single English words only)
+    if (!/\s/.test(key) && (!phoneticUk || !phoneticUs || !exampleSentence)) {
       try {
         const dictUrl = `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(key)}`;
         const resp = await fetchWithTimeout(dictUrl, { method: 'GET', headers: { Accept: 'application/json' } }, 2800);
@@ -854,6 +964,7 @@ async function fetchDualPhonetics(word: string): Promise<{ phoneticUk: string; p
           const entries = (await resp.json()) as Array<{
             phonetic?: string;
             phonetics?: Array<{ text?: string; audio?: string }>;
+            meanings?: Array<{ definitions?: Array<{ example?: string }> }>;
           }>;
           const first = Array.isArray(entries) ? entries[0] : undefined;
           const list = Array.isArray(first?.phonetics) ? first.phonetics : [];
@@ -870,6 +981,19 @@ async function fetchDualPhonetics(word: string): Promise<{ phoneticUk: string; p
           const generic = normalizePhoneticSlash(first?.phonetic || list.find((p) => p?.text)?.text || '');
           if (!phoneticUk && generic) phoneticUk = generic;
           if (!phoneticUs && generic) phoneticUs = generic;
+
+          if (!exampleSentence && Array.isArray(entries)) {
+            outer: for (const entry of entries) {
+              for (const m of entry?.meanings || []) {
+                for (const d of m?.definitions || []) {
+                  if (d?.example && String(d.example).trim().length > 10) {
+                    exampleSentence = String(d.example).replace(/\s+/g, ' ').trim().slice(0, 260);
+                    break outer;
+                  }
+                }
+              }
+            }
+          }
         }
       } catch {
         // silent fallback
@@ -879,8 +1003,14 @@ async function fetchDualPhonetics(word: string): Promise<{ phoneticUk: string; p
     if (phoneticUk && !phoneticUs) phoneticUs = phoneticUk;
     if (phoneticUs && !phoneticUk) phoneticUk = phoneticUs;
 
-    const result = { phoneticUk, phoneticUs };
-    if (phoneticUk || phoneticUs) {
+    const result: WordDictionaryMeta = {
+      phoneticUk,
+      phoneticUs,
+      quickTranslation,
+      exampleSentence,
+      exampleSentenceZh,
+    };
+    if (phoneticUk || phoneticUs || quickTranslation || exampleSentence || exampleSentenceZh) {
       wordPhoneticCache.set(key, result);
     }
     return result;
@@ -1226,9 +1356,17 @@ const OFFLINE_ROOTS: ReadonlyArray<{
   },
 ];
 
+function splitBasicSyllables(word: string): string {
+  const lower = word.toLowerCase();
+  if (lower.length <= 4) return lower;
+  const parts = lower.match(/[^aeiouy]*[aeiouy]+(?:[^aeiouy](?![aeiouy]))?/gi);
+  if (!parts || parts.length <= 1) return lower;
+  return parts.join('·');
+}
+
 function analyzeOfflineEtymology(word: string): WordEtymologyPayload {
   const lower = word.toLowerCase();
-  if (!isWordEtymologyEligibleServer(word) || lower.length < 5) {
+  if (!isWordEtymologyEligibleServer(word) || lower.length < 3) {
     return { hasEtymology: false, summary: '', parts: [], mnemonic: '', cognates: [], source: 'local' };
   }
 
@@ -1267,7 +1405,15 @@ function analyzeOfflineEtymology(word: string): WordEtymologyPayload {
   }
 
   if (parts.length < 2 && !matchedRoot) {
-    return { hasEtymology: false, summary: '', parts: [], mnemonic: '', cognates: [], source: 'local' };
+    const syllables = splitBasicSyllables(lower);
+    return {
+      hasEtymology: true,
+      summary: syllables,
+      parts: [{ part: lower, kind: 'root', meaning: '基础词根' }],
+      mnemonic: `基础独立词根「${lower}」${syllables !== lower ? `（按音节切分：${syllables}）` : ''}，建议结合读音节奏与语境例句整体记忆。`,
+      cognates: [],
+      source: 'local',
+    };
   }
 
   const summary = parts.map((p) => p.part).join(' + ');
@@ -1870,7 +2016,9 @@ function mapCloudVoiceToGeminiVoice(cloudVoice: string, _langCode: string): stri
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '6mb' }));
+  // Initialize local SQLite ECDICT offline database on startup
+  const ecdictDb = getEcdictDb();
 
   // Lightweight sliding-window rate guard for upstream API routes (generous burst for active readers)
   const apiRateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -1917,8 +2065,10 @@ async function startServer() {
     }
 
     const acceptEncoding = String(req.headers['accept-encoding'] || '');
-    const isBinaryZip = req.path === '/api/extension/download' && req.query.encoding !== 'base64';
-    if (!isBinaryZip && req.path.startsWith('/api/') && /\bgzip\b/i.test(acceptEncoding)) {
+    const isBinaryDownload =
+      (req.path === '/api/extension/download' || req.path === '/api/vocab/sqlite/download') &&
+      req.query.encoding !== 'base64';
+    if (!isBinaryDownload && req.path.startsWith('/api/') && /\bgzip\b/i.test(acceptEncoding)) {
       const origJson = res.json.bind(res);
       res.json = ((body: unknown) => {
         if (res.headersSent) return res;
@@ -2781,6 +2931,53 @@ async function startServer() {
     }
   });
 
+  function buildDictBadgeInfo(rawWord: string, fromLocalSqliteOverride?: boolean) {
+    const resolved = ecdictDb.resolveWordOrLemma(rawWord);
+    const canonicalWord = resolved.canonicalWord;
+    if (!canonicalWord) return null;
+    const rec = resolved.record;
+    const inBooks = ecdictDb.getWordBookMembershipDetails(canonicalWord);
+    if (!rec && inBooks.length === 0) return null;
+    return {
+      canonicalWord,
+      matchedViaLemma: resolved.matchedViaLemma,
+      inflectedFrom: resolved.inflectedFrom,
+      pos: rec?.pos || '',
+      tag: rec?.tag || '',
+      bnc: rec?.bnc || 0,
+      frq: rec?.frq || 0,
+      collins: rec?.collins || 0,
+      oxford: rec?.oxford || 0,
+      exchange: rec?.exchange || '',
+      definition: rec?.definition || '',
+      translation: rec?.translation || '',
+      inBooks,
+      fromLocalSqlite: fromLocalSqliteOverride ?? Boolean(rec),
+    };
+  }
+
+  function buildEtymologyFromSqlite(
+    word: string,
+    summary?: string,
+    mnemonic?: string,
+    cognates?: Array<{ word: string; gloss: string }>,
+  ): WordEtymologyPayload | null {
+    const cleanSummary = String(summary || '').trim();
+    const cleanMnemonic = String(mnemonic || '').trim();
+    const cleanCognates = Array.isArray(cognates) ? cognates.slice(0, 4) : [];
+    if (!cleanSummary && !cleanMnemonic) return null;
+    // Try offline morpheme breakdown so the visual part chips render nicely when possible
+    const offline = analyzeOfflineEtymology(word);
+    return {
+      hasEtymology: true,
+      summary: cleanSummary || offline?.summary || '',
+      parts: offline?.parts || [],
+      mnemonic: cleanMnemonic || offline?.mnemonic || '',
+      cognates: cleanCognates.length > 0 ? cleanCognates : offline?.cognates || [],
+      source: 'local',
+    };
+  }
+
   // Contextual deep explanation + opposite-pane aligned span extraction for bilingual document reading
   app.post('/api/word-insights', async (req, res) => {
     try {
@@ -2794,41 +2991,776 @@ async function startServer() {
           etymology: null,
           etymologyEligible: false,
           cached: false,
+          dictInfo: null,
         });
       }
 
       const includeEtymology = req.body?.includeEtymology === true;
       const requestedProvider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'deepseek') as ServerProvider;
       const etymologyEligible = isWordEtymologyEligibleServer(lookupWord);
-      const key = lookupWord.toLowerCase();
 
-      const wasPhoneticCached = Boolean(wordPhoneticCache.get(key));
+      // 1. Local SQLite ECDICT hit FIRST (0ms offline, supports lemmatization via exchange + morphology)
+      const resolved = ecdictDb.resolveWordOrLemma(lookupWord);
+      const localRec = resolved.record;
+      const canonicalWord = resolved.canonicalWord || lookupWord.toLowerCase();
+      const key = canonicalWord.toLowerCase();
 
-      // Always fetch free UK/US dual phonetics (0 AI tokens).
-      // STRICT ZERO-TOKEN GUARD: Only invoke AI etymology when includeEtymology === true!
+      const hasLocalPhonetics = Boolean(localRec && (localRec.phoneticUs || localRec.phoneticUk));
+      const localEtymology =
+        localRec && etymologyEligible
+          ? buildEtymologyFromSqlite(
+              canonicalWord,
+              localRec.etymologySummary,
+              localRec.etymologyMnemonic,
+              localRec.cognates,
+            )
+          : null;
+
+      const wasPhoneticCached = hasLocalPhonetics || Boolean(wordPhoneticCache.get(key));
+
+      const buildFallbackExample = (
+        word: string,
+        posStr?: string,
+        transStr?: string,
+      ): { en: string; zh: string } => {
+        const cleanGloss = (transStr || '')
+          .split(/\n/)[0]
+          .replace(/^[a-zA-Z./]+\s+/, '')
+          .split(/[;；,，]/)[0]
+          .trim()
+          .slice(0, 24);
+        const posLower = `${posStr || ''} ${transStr || ''}`.toLowerCase();
+        if (/\b(v|vt|vi)\b|\bv\./.test(posLower)) {
+          return {
+            en: `They tried to ${word} the issue carefully before making a decision.`,
+            zh: cleanGloss
+              ? `在做决定之前，他们尝试认真地「${cleanGloss}」这个问题。`
+              : `在做决定之前，他们尝试认真处理「${word}」相关的问题。`,
+          };
+        }
+        if (/\b(adj|a)\b|\badj\.|\ba\./.test(posLower)) {
+          return {
+            en: `This approach proved to be remarkably ${word} in practice.`,
+            zh: cleanGloss
+              ? `这种方法在实践中证明非常「${cleanGloss}」。`
+              : `这种方法在实践中表现出明显的「${word}」特征。`,
+          };
+        }
+        if (/\badv\b|\badv\./.test(posLower)) {
+          return {
+            en: `She explained the concept ${word} during the seminar.`,
+            zh: cleanGloss
+              ? `她在研讨会上「${cleanGloss}」地阐释了这个概念。`
+              : `她在研讨会上以「${word}」的方式阐释了这个概念。`,
+          };
+        }
+        return {
+          en: `Understanding the role of ${word} is essential in this context.`,
+          zh: cleanGloss
+            ? `在这个语境下，理解「${cleanGloss}」的作用非常关键。`
+            : `在这个语境下，理解「${word}」的作用非常关键。`,
+        };
+      };
+
+      const hasLocalExample = Boolean(localRec?.examples?.[0]?.en);
+
+      // Always prefer local SQLite phonetics/etymology (0 network + 0 AI tokens); fetch remotely only for gaps.
       const [phonetics, etymology] = await Promise.all([
-        fetchDualPhonetics(lookupWord),
-        includeEtymology && etymologyEligible
-          ? fetchWordEtymology({
-              word: lookupWord,
-              requestedProvider,
-              model: req.body?.model,
-              endpoint: req.body?.endpoint,
+        hasLocalPhonetics && hasLocalExample
+          ? Promise.resolve({
+              phoneticUk: localRec!.phoneticUk || localRec!.phonetic || '',
+              phoneticUs: localRec!.phoneticUs || localRec!.phonetic || '',
+              quickTranslation: localRec!.translation.replace(/\n+/g, '；'),
+              exampleSentence: localRec!.examples![0].en,
+              exampleSentenceZh: localRec!.examples![0].zh || '',
             })
-          : Promise.resolve(wordEtymologyCache.get(key) || null),
+          : fetchDualPhonetics(canonicalWord).then((remote) => ({
+              phoneticUk: localRec?.phoneticUk || localRec?.phonetic || remote.phoneticUk || '',
+              phoneticUs: localRec?.phoneticUs || localRec?.phonetic || remote.phoneticUs || '',
+              quickTranslation: localRec?.translation?.replace(/\n+/g, '；') || remote.quickTranslation || '',
+              exampleSentence: localRec?.examples?.[0]?.en || remote.exampleSentence || '',
+              exampleSentenceZh: localRec?.examples?.[0]?.zh || remote.exampleSentenceZh || '',
+            })),
+        etymologyEligible
+          ? localEtymology
+            ? Promise.resolve(localEtymology)
+            : includeEtymology
+              ? fetchWordEtymology({
+                  word: canonicalWord,
+                  requestedProvider,
+                  model: req.body?.model,
+                  endpoint: req.body?.endpoint,
+                })
+              : Promise.resolve(wordEtymologyCache.get(key) || analyzeOfflineEtymology(canonicalWord))
+          : Promise.resolve(null),
       ]);
 
+      const resolvedEtymology =
+        etymology && etymology.hasEtymology
+          ? etymology
+          : etymologyEligible
+            ? analyzeOfflineEtymology(canonicalWord)
+            : null;
+
+      let finalExampleEn = phonetics.exampleSentence || localRec?.examples?.[0]?.en || '';
+      let finalExampleZh = phonetics.exampleSentenceZh || localRec?.examples?.[0]?.zh || '';
+      if (!finalExampleEn) {
+        const fb = buildFallbackExample(canonicalWord, localRec?.pos, localRec?.translation || phonetics.quickTranslation);
+        finalExampleEn = fb.en;
+        finalExampleZh = fb.zh;
+      }
+
+      // 2. Automatic write-back to local SQLite base dictionary whenever remote lookup fills new fields
+      if (
+        !hasLocalPhonetics ||
+        (!hasLocalExample && Boolean(phonetics.exampleSentence)) ||
+        (resolvedEtymology && resolvedEtymology.hasEtymology && !localRec?.etymologySummary && !localRec?.etymologyMnemonic)
+      ) {
+        if (
+          phonetics.phoneticUs ||
+          phonetics.phoneticUk ||
+          phonetics.quickTranslation ||
+          (resolvedEtymology && resolvedEtymology.hasEtymology)
+        ) {
+          try {
+            ecdictDb.upsertBaseWord({
+              word: canonicalWord,
+              phoneticUk: phonetics.phoneticUk || undefined,
+              phoneticUs: phonetics.phoneticUs || undefined,
+              translation: localRec?.translation || phonetics.quickTranslation || undefined,
+              etymologySummary: resolvedEtymology?.summary || undefined,
+              etymologyMnemonic: resolvedEtymology?.mnemonic || undefined,
+              cognates: resolvedEtymology?.cognates?.length ? resolvedEtymology.cognates : undefined,
+              examples: phonetics.exampleSentence
+                ? [{ en: phonetics.exampleSentence, zh: phonetics.exampleSentenceZh || '' }]
+                : undefined,
+              source: localRec ? localRec.source : 'popover-lookup',
+            });
+          } catch {
+            // non-fatal cache write-back
+          }
+        }
+      }
+
+      const dictInfo = buildDictBadgeInfo(lookupWord, Boolean(localRec));
+
       return res.json({
-        word: lookupWord,
+        word: canonicalWord,
         phoneticUk: phonetics.phoneticUk,
         phoneticUs: phonetics.phoneticUs,
-        etymology,
+        quickTranslation: phonetics.quickTranslation || localRec?.translation?.replace(/\n+/g, '；') || '',
+        exampleSentence: finalExampleEn,
+        exampleSentenceZh: finalExampleZh,
+        etymology: resolvedEtymology,
         etymologyEligible,
         cached: wasPhoneticCached,
+        dictInfo,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : '词源与音标获取失败';
       return res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/vocab-enrich', async (req, res) => {
+    try {
+      const cjkRe = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]/;
+      let rawWord = typeof req.body?.word === 'string' ? req.body.word.trim().slice(0, 80) : '';
+      let existingTrans =
+        typeof req.body?.translation === 'string'
+          ? req.body.translation.trim()
+          : typeof req.body?.existingTranslation === 'string'
+            ? req.body.existingTranslation.trim()
+            : '';
+      if (!rawWord) {
+        return res.status(400).json({ error: '缺少词条文本' });
+      }
+      // English Vocabulary Book rule: if word is Chinese and translation is English, normalize/swap
+      if (cjkRe.test(rawWord) && existingTrans && !cjkRe.test(existingTrans) && /[a-zA-Z]/.test(existingTrans)) {
+        const tmp = rawWord;
+        rawWord = existingTrans.replace(/^[\s"'`“”‘’.,!?;:()[\]{}<>]+|[\s"'`“”‘’.,!?;:()[\]{}<>]+$/g, '').trim();
+        existingTrans = tmp;
+      }
+
+      const existingUs = typeof req.body?.phoneticUs === 'string' ? req.body.phoneticUs.trim() : '';
+      const existingUk = typeof req.body?.phoneticUk === 'string' ? req.body.phoneticUk.trim() : '';
+      const existingEtym = typeof req.body?.etymologySummary === 'string' ? req.body.etymologySummary.trim() : '';
+      const existingMnemonic = typeof req.body?.etymologyMnemonic === 'string' ? req.body.etymologyMnemonic.trim() : '';
+      let existingContext =
+        typeof req.body?.contextSentence === 'string'
+          ? req.body.contextSentence.trim()
+          : typeof req.body?.existingContext === 'string'
+            ? req.body.existingContext.trim()
+            : '';
+      let existingContextZh =
+        typeof req.body?.contextSentenceZh === 'string'
+          ? req.body.contextSentenceZh.trim()
+          : typeof req.body?.existingContextZh === 'string'
+            ? req.body.existingContextZh.trim()
+            : '';
+
+      if (existingContext && cjkRe.test(existingContext)) {
+        if (!existingContextZh) existingContextZh = existingContext;
+        existingContext = '';
+      }
+
+      const requestedProvider = (ALLOWED_PROVIDERS.has(req.body?.provider) ? req.body.provider : 'bing') as ServerProvider;
+      const isEnglishTerm = !cjkRe.test(rawWord) && /[a-zA-Z]/.test(rawWord);
+      const lookupWord = extractLookupEnglishWordServer(rawWord);
+      const needsDict =
+        isEnglishTerm &&
+        (!existingUs ||
+          !existingUk ||
+          !existingTrans ||
+          existingTrans.toLowerCase() === rawWord.toLowerCase() ||
+          !existingContext ||
+          !existingContextZh);
+      const needsEtym = Boolean(lookupWord) && isWordEtymologyEligibleServer(lookupWord) && (!existingEtym || !existingMnemonic);
+
+      const [dictMeta, etymology] = await Promise.all([
+        needsDict
+          ? fetchDualPhonetics(rawWord)
+          : Promise.resolve({
+              phoneticUk: '',
+              phoneticUs: '',
+              quickTranslation: '',
+              exampleSentence: '',
+              exampleSentenceZh: '',
+            }),
+        needsEtym && lookupWord
+          ? fetchWordEtymology({ word: lookupWord, requestedProvider })
+          : Promise.resolve(null),
+      ]);
+
+      const translateFreeSafe = async (txt: string, target: 'zh-CN' | 'en-US'): Promise<string> => {
+        if (!txt.trim()) return '';
+        try {
+          return (await callBingTranslate(txt, target)).trim();
+        } catch {
+          try {
+            return (await callGoogleFreeTranslate(txt, target)).trim();
+          } catch {
+            return '';
+          }
+        }
+      };
+
+      let translation = existingTrans && existingTrans.toLowerCase() !== rawWord.toLowerCase() ? existingTrans : '';
+      if (!translation && dictMeta.quickTranslation) {
+        translation = dictMeta.quickTranslation;
+      }
+      if (!translation && isEnglishTerm) {
+        translation = await translateFreeSafe(rawWord, 'zh-CN');
+      }
+
+      // Paired English-first + Chinese-second example sentences
+      let contextSentence = existingContext;
+      let contextSentenceZh = existingContextZh;
+      if (!contextSentence && dictMeta.exampleSentence) {
+        contextSentence = dictMeta.exampleSentence;
+        if (dictMeta.exampleSentenceZh) {
+          contextSentenceZh = dictMeta.exampleSentenceZh;
+        }
+      }
+      if (contextSentence && !contextSentenceZh) {
+        contextSentenceZh = await translateFreeSafe(contextSentence, 'zh-CN');
+      } else if (!contextSentence && contextSentenceZh) {
+        contextSentence = await translateFreeSafe(contextSentenceZh, 'en-US');
+      }
+
+      let etymologySummary = existingEtym;
+      let etymologyMnemonic = existingMnemonic;
+      if (etymology) {
+        if (!etymologySummary && Array.isArray(etymology.parts) && etymology.parts.length > 0) {
+          etymologySummary = etymology.parts
+            .map((p) => (p.meaning ? `${p.part}(${p.meaning})` : p.part))
+            .join(' + ')
+            .slice(0, 220);
+        }
+        if (!etymologySummary && etymology.summary) {
+          etymologySummary = etymology.summary.slice(0, 220);
+        }
+        if (!etymologyMnemonic && etymology.mnemonic) {
+          etymologyMnemonic = etymology.mnemonic.slice(0, 220);
+        }
+      }
+
+      // Also sync enriched fields back into local SQLite ECDICT base table so offline lookups benefit
+      try {
+        const normWord = normalizeDictWord(rawWord);
+        if (normWord && /^[a-z][a-z'\s-]{1,60}$/i.test(normWord)) {
+          ecdictDb.upsertBaseWord({
+            word: normWord,
+            translation: translation || existingTrans,
+            phoneticUs: existingUs || dictMeta.phoneticUs || '',
+            phoneticUk: existingUk || dictMeta.phoneticUk || '',
+            etymologySummary,
+            etymologyMnemonic,
+            examples: contextSentence ? [{ en: contextSentence, zh: contextSentenceZh || '' }] : [],
+            source: 'enriched-cache',
+          });
+        }
+      } catch {
+        // non-fatal cache sync
+      }
+
+      return res.json({
+        word: rawWord,
+        translation: translation || existingTrans,
+        phoneticUs: existingUs || dictMeta.phoneticUs || '',
+        phoneticUk: existingUk || dictMeta.phoneticUk || '',
+        etymologySummary,
+        etymologyMnemonic,
+        contextSentence,
+        contextSentenceZh,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '词条补全失败';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  // ==================== Local SQLite ECDICT Dictionary & Multi-Wordbook API ====================
+
+  async function lookupAndCacheRemoteDictWord(rawWord: string) {
+    const norm = normalizeDictWord(rawWord);
+    if (!norm || !/^[a-z][a-z'\s-]{0,58}$/i.test(norm)) return null;
+    const existing = ecdictDb.getBaseWord(norm);
+    if (existing && (existing.translation || existing.definition)) return existing;
+
+    const [dictMeta, freeDictDef] = await Promise.all([
+      fetchDualPhonetics(norm),
+      (async () => {
+        if (/\s/.test(norm)) return { definition: '', pos: '' };
+        try {
+          const resp = await fetchWithTimeout(
+            `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(norm)}`,
+            { method: 'GET', headers: { Accept: 'application/json' } },
+            2800,
+          );
+          if (!resp.ok) return { definition: '', pos: '' };
+          const entries = (await resp.json()) as Array<{
+            meanings?: Array<{
+              partOfSpeech?: string;
+              definitions?: Array<{ definition?: string }>;
+            }>;
+          }>;
+          const posSet = new Set<string>();
+          const defLines: string[] = [];
+          for (const m of entries?.[0]?.meanings || []) {
+            const posShort = m?.partOfSpeech
+              ? m.partOfSpeech
+                  .replace(/^noun$/i, 'n.')
+                  .replace(/^verb$/i, 'v.')
+                  .replace(/^adjective$/i, 'adj.')
+                  .replace(/^adverb$/i, 'adv.')
+                  .replace(/^preposition$/i, 'prep.')
+                  .replace(/^conjunction$/i, 'conj.')
+              : '';
+            if (posShort) posSet.add(posShort);
+            const firstDef = m?.definitions?.[0]?.definition?.trim();
+            if (firstDef) {
+              defLines.push(posShort ? `${posShort} ${firstDef}` : firstDef);
+            }
+          }
+          return {
+            definition: defLines.slice(0, 3).join('\n'),
+            pos: Array.from(posSet).slice(0, 3).join(' / '),
+          };
+        } catch {
+          return { definition: '', pos: '' };
+        }
+      })(),
+    ]);
+
+    let translation = dictMeta.quickTranslation || '';
+    if (!translation) {
+      try {
+        translation = (await callBingTranslate(norm, 'zh-CN')).trim();
+      } catch {
+        try {
+          translation = (await callGoogleFreeTranslate(norm, 'zh-CN')).trim();
+        } catch {
+          translation = '';
+        }
+      }
+    }
+
+    const offlineEtym = !/\s/.test(norm) ? analyzeOfflineEtymology(norm) : null;
+    const etymSummary = offlineEtym?.hasEtymology
+      ? offlineEtym.parts.map((p) => (p.meaning ? `${p.part}(${p.meaning})` : p.part)).join(' + ')
+      : '';
+    const examples =
+      dictMeta.exampleSentence
+        ? [{ en: dictMeta.exampleSentence, zh: dictMeta.exampleSentenceZh || '' }]
+        : [];
+
+    if (!translation && !freeDictDef.definition && !dictMeta.phoneticUs) {
+      return null;
+    }
+
+    return ecdictDb.upsertBaseWord({
+      word: norm,
+      phoneticUk: dictMeta.phoneticUk || '',
+      phoneticUs: dictMeta.phoneticUs || '',
+      pos: freeDictDef.pos || '',
+      translation,
+      definition: freeDictDef.definition || '',
+      etymologySummary: etymSummary,
+      etymologyMnemonic: offlineEtym?.hasEtymology ? offlineEtym.mnemonic : '',
+      cognates: offlineEtym?.hasEtymology ? offlineEtym.cognates : [],
+      examples,
+      source: 'remote-cached',
+    });
+  }
+
+  app.get('/api/vocab/overview', (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(ecdictDb.getOverview());
+    } catch (error) {
+      return res.status(500).json({ error: error instanceof Error ? error.message : '读取词本概览失败' });
+    }
+  });
+
+  app.get('/api/vocab/prefs', (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({ prefs: ecdictDb.getUserPrefs() });
+    } catch (error) {
+      return res.status(500).json({ error: error instanceof Error ? error.message : '读取折叠习惯失败' });
+    }
+  });
+
+  app.put('/api/vocab/prefs', (req, res) => {
+    try {
+      const next = ecdictDb.saveUserPrefs((req.body ?? {}) as Record<string, unknown>);
+      return res.json({ prefs: next });
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : '保存折叠习惯失败' });
+    }
+  });
+
+  app.get('/api/vocab/books/:bookId/words', (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const bookId = String(req.params.bookId || '').slice(0, 80);
+      const isAllExport = req.query.all === '1' || req.query.all === 'true';
+      const page = Number(req.query.page) || 1;
+      const pageSize = isAllExport ? 5000 : Number(req.query.pageSize) || 40;
+      const rawFilter = String(req.query.filter || 'all');
+      const filter =
+        rawFilter === 'due' || rawFilter === 'new' || rawFilter === 'hot' || rawFilter === 'mastered'
+          ? rawFilter
+          : 'all';
+      const chapter = String(req.query.chapter || 'all').slice(0, 80);
+      const search = String(req.query.search || '').slice(0, 80);
+      const rawSort = String(req.query.sortBy || 'order');
+      const sortBy =
+        rawSort === 'alpha' || rawSort === 'freq' || rawSort === 'due' || rawSort === 'recent'
+          ? rawSort
+          : 'order';
+
+      const data = ecdictDb.getBookWordsPage(bookId, {
+        page,
+        pageSize,
+        filter,
+        chapter,
+        search,
+        sortBy,
+      });
+      if (!data.book) {
+        return res.status(404).json({ error: '未找到指定单词本' });
+      }
+      return res.json(data);
+    } catch (error) {
+      return res.status(500).json({ error: error instanceof Error ? error.message : '读取词本词条失败' });
+    }
+  });
+
+  app.get('/api/vocab/books/:bookId/review-queue', (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const bookId = String(req.params.bookId || '').slice(0, 80);
+      const limit = Number(req.query.limit) || 20;
+      const chapter = String(req.query.chapter || 'all').slice(0, 80);
+      const rawScope = String(req.query.scope || 'due');
+      const scope =
+        rawScope === 'new' || rawScope === 'learning' || rawScope === 'random' ? rawScope : 'due';
+      const countOnly = req.query.countOnly === '1' || req.query.countOnly === 'true';
+      const session = ecdictDb.getBookStudySession(bookId, {
+        limit,
+        chapter,
+        scope,
+        countOnly,
+      });
+      return res.json(session);
+    } catch (error) {
+      return res.status(500).json({ error: error instanceof Error ? error.message : '获取复习队列失败' });
+    }
+  });
+
+  app.post('/api/vocab/books', (req, res) => {
+    try {
+      const book = ecdictDb.createWordbook({
+        name: req.body?.name,
+        category: req.body?.category,
+        description: req.body?.description,
+        stageLabel: req.body?.stageLabel,
+      });
+      return res.status(201).json({ book, books: ecdictDb.listWordbooks(), sqlite: ecdictDb.getSqliteMeta() });
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : '创建单词本失败' });
+    }
+  });
+
+  app.patch('/api/vocab/books/:bookId', (req, res) => {
+    try {
+      const book = ecdictDb.updateWordbook(String(req.params.bookId || ''), {
+        name: req.body?.name,
+        category: req.body?.category,
+        description: req.body?.description,
+        stageLabel: req.body?.stageLabel,
+      });
+      return res.json({ book, books: ecdictDb.listWordbooks() });
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : '更新单词本失败' });
+    }
+  });
+
+  app.delete('/api/vocab/books/:bookId', (req, res) => {
+    try {
+      const deleted = ecdictDb.deleteWordbook(String(req.params.bookId || ''));
+      if (!deleted) return res.status(404).json({ error: '单词本不存在' });
+      return res.json({ ok: true, books: ecdictDb.listWordbooks(), sqlite: ecdictDb.getSqliteMeta() });
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : '删除单词本失败' });
+    }
+  });
+
+  app.post('/api/vocab/books/:bookId/reset', (req, res) => {
+    try {
+      const changed = ecdictDb.resetWordbookProgress(String(req.params.bookId || ''));
+      return res.json({ changed, books: ecdictDb.listWordbooks() });
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : '重置进度失败' });
+    }
+  });
+
+  app.post('/api/vocab/books/:bookId/words', async (req, res) => {
+    try {
+      const bookId = String(req.params.bookId || '');
+      const rawWord = String(req.body?.word || '').trim();
+      if (!rawWord) return res.status(400).json({ error: '缺少单词参数' });
+
+      // Ensure base dictionary metadata is populated if not yet present in SQLite
+      const norm = normalizeDictWord(rawWord);
+      if (norm && !ecdictDb.getBaseWord(norm) && !req.body?.translation) {
+        await lookupAndCacheRemoteDictWord(norm);
+      }
+
+      const entry = ecdictDb.addWordToBook(bookId, {
+        word: rawWord,
+        translation: req.body?.translation,
+        definition: req.body?.definition,
+        phoneticUk: req.body?.phoneticUk,
+        phoneticUs: req.body?.phoneticUs,
+        pos: req.body?.pos,
+        exchange: req.body?.exchange,
+        tag: req.body?.tag,
+        etymologySummary: req.body?.etymologySummary,
+        etymologyMnemonic: req.body?.etymologyMnemonic,
+        chapter: req.body?.chapter,
+        tags: req.body?.tags,
+        userNote: req.body?.userNote,
+        sourceTitle: req.body?.sourceTitle,
+        sourceUrl: req.body?.sourceUrl,
+        sourceDomain: req.body?.sourceDomain,
+        customContextEn: req.body?.customContextEn || req.body?.contextSentence,
+        customContextZh: req.body?.customContextZh || req.body?.contextSentenceZh,
+        status: req.body?.status,
+        lookupCount: req.body?.lookupCount,
+        reviewCount: req.body?.reviewCount,
+        nextReviewAt: req.body?.nextReviewAt,
+      });
+      return res.status(201).json({ entry, books: ecdictDb.listWordbooks(), sqlite: ecdictDb.getSqliteMeta() });
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : '添加单词失败' });
+    }
+  });
+
+  app.patch('/api/vocab/books/:bookId/words/:word', (req, res) => {
+    try {
+      const bookId = String(req.params.bookId || '').slice(0, 80);
+      const word = String(req.params.word || '').slice(0, 80);
+      const entry = ecdictDb.updateBookWord(bookId, word, {
+        grade: req.body?.grade,
+        status: req.body?.status,
+        tags: req.body?.tags,
+        userNote: req.body?.userNote,
+        chapter: req.body?.chapter,
+        incrementLookup: req.body?.incrementLookup === true,
+      });
+      if (!entry) return res.status(404).json({ error: '词本中未找到该词条' });
+      return res.json({ entry, books: ecdictDb.listWordbooks() });
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : '更新词条失败' });
+    }
+  });
+
+  app.delete('/api/vocab/books/:bookId/words/:word', (req, res) => {
+    try {
+      const bookId = String(req.params.bookId || '').slice(0, 80);
+      const word = String(req.params.word || '').slice(0, 80);
+      const removed = ecdictDb.removeWordFromBook(bookId, word);
+      return res.json({ removed, books: ecdictDb.listWordbooks(), sqlite: ecdictDb.getSqliteMeta() });
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : '移除词条失败' });
+    }
+  });
+
+  app.post('/api/vocab/books/:bookId/copy-word', (req, res) => {
+    try {
+      const fromBookId = String(req.params.bookId || '').slice(0, 80);
+      const toBookId = String(req.body?.toBookId || '').slice(0, 80);
+      const word = String(req.body?.word || '').slice(0, 80);
+      const move = req.body?.move === true;
+      const ok = ecdictDb.copyOrMoveWord(fromBookId, toBookId, word, move);
+      if (!ok) return res.status(404).json({ error: '未找到要复制/移动的词条' });
+      return res.json({ ok: true, books: ecdictDb.listWordbooks(), sqlite: ecdictDb.getSqliteMeta() });
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : '操作失败' });
+    }
+  });
+
+  app.post('/api/vocab/books/:bookId/import', (req, res) => {
+    try {
+      const bookId = String(req.params.bookId || '').slice(0, 80);
+      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+      if (content.length > 2 * 1024 * 1024) {
+        return res.status(413).json({ error: '单次导入内容不能超过 2 MB' });
+      }
+      const format =
+        req.body?.format === 'json' || req.body?.format === 'csv' || req.body?.format === 'txt'
+          ? req.body.format
+          : undefined;
+      const result = ecdictDb.importIntoBook(bookId, content, format);
+      return res.json({
+        ...result,
+        books: ecdictDb.listWordbooks(),
+        sqlite: ecdictDb.getSqliteMeta(),
+      });
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : '导入词表失败' });
+    }
+  });
+
+  app.get('/api/dict/lookup', async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const q = String(req.query.q || '').trim().slice(0, 80);
+      const allowRemote = req.query.remote === '1' || req.query.remote === 'true';
+      const matches = ecdictDb.searchDictionary(q, 16);
+      const norm = normalizeDictWord(q);
+      let exact = matches.find((m) => m.word.toLowerCase() === norm) || null;
+      let fetchedRemote = false;
+
+      if (!exact && norm) {
+        const lemmaHit = ecdictDb.resolveWordOrLemma(norm);
+        if (lemmaHit.record) {
+          exact = lemmaHit.record;
+          if (!matches.some((m) => m.word.toLowerCase() === lemmaHit.record!.word.toLowerCase())) {
+            matches.unshift(lemmaHit.record);
+          }
+        }
+      }
+
+      if (!exact && allowRemote && norm && /^[a-z][a-z'\s-]{1,48}$/i.test(norm)) {
+        const fetched = await lookupAndCacheRemoteDictWord(norm);
+        if (fetched) {
+          exact = fetched;
+          fetchedRemote = true;
+          if (!matches.some((m) => m.word.toLowerCase() === fetched.word.toLowerCase())) {
+            matches.unshift(fetched);
+          }
+        }
+      }
+
+      return res.json({
+        query: q,
+        exact,
+        matches,
+        fetchedRemote,
+        sqlite: ecdictDb.getSqliteMeta(),
+      });
+    } catch (error) {
+      return res.status(500).json({ error: error instanceof Error ? error.message : '词典查询失败' });
+    }
+  });
+
+  // Reading lookup feedback loop: increment lookup_count across all wordbooks & demote mastered words if forgotten
+  app.post('/api/vocab/lookup-hit', (req, res) => {
+    try {
+      const rawWord = typeof req.body?.word === 'string' ? req.body.word.trim().slice(0, 80) : '';
+      if (!rawWord) {
+        return res.json({
+          canonicalWord: '',
+          matchedViaLemma: false,
+          demotedFromMastered: false,
+          inBooks: [],
+          books: ecdictDb.listWordbooks(),
+        });
+      }
+      const result = ecdictDb.recordWordLookupAcrossBooks(rawWord);
+      return res.json({
+        ...result,
+        books: ecdictDb.listWordbooks(),
+      });
+    } catch (error) {
+      return res.status(500).json({ error: error instanceof Error ? error.message : '记录查词行为失败' });
+    }
+  });
+
+  app.get('/api/vocab/sqlite/download', (req, res) => {
+    try {
+      const fileName = 'lumina-ecdict-offline.sqlite';
+      const snap = ecdictDb.exportSqliteSnapshotFile();
+      if (req.query.encoding === 'base64') {
+        try {
+          if (snap.byteLength > 25 * 1024 * 1024) {
+            return res.status(413).json({
+              error: '全量 SQLite 词库体积较大，请直接通过二进制流下载',
+              byteLength: snap.byteLength,
+            });
+          }
+          const buf = fs.readFileSync(snap.tmpPath);
+          res.setHeader('Cache-Control', 'no-store');
+          return res.json({
+            fileName,
+            byteLength: buf.length,
+            base64: buf.toString('base64'),
+          });
+        } finally {
+          snap.cleanup();
+        }
+      }
+      res.setHeader('Content-Type', 'application/x-sqlite3');
+      res.setHeader('Content-Encoding', 'identity');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('Content-Length', String(snap.byteLength));
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      const stream = fs.createReadStream(snap.tmpPath);
+      stream.on('error', () => {
+        snap.cleanup();
+        if (!res.headersSent) res.status(500).end();
+      });
+      res.on('close', snap.cleanup);
+      res.on('finish', snap.cleanup);
+      stream.pipe(res);
+      return;
+    } catch (error) {
+      return res.status(500).json({ error: error instanceof Error ? error.message : '导出 SQLite 离线包失败' });
     }
   });
 
@@ -2863,13 +3795,15 @@ async function startServer() {
               ? analyzeOfflineEtymology(lookupWord)
               : wordEtymologyCache.get(lookupWord.toLowerCase()) || null
             : null;
+        const dictInfo = lookupWord ? buildDictBadgeInfo(lookupWord) : null;
         return res.json({
           ...freeResult,
           phoneticUk: phonetics.phoneticUk,
           phoneticUs: phonetics.phoneticUs,
-          lookupWord: lookupWord || '',
+          lookupWord: dictInfo?.canonicalWord || lookupWord || '',
           etymologyEligible,
           etymology,
+          dictInfo,
           cached: false,
         });
       }
@@ -2887,7 +3821,8 @@ async function startServer() {
       const cacheKey = `${baseKey}|etym:${includeEtymology ? '1' : '0'}`;
       const cached = explainCache.get(cacheKey) || (!includeEtymology ? explainCache.get(`${baseKey}|etym:1`) : undefined);
       if (cached) {
-        return res.json({ ...cached, cached: true });
+        const liveDictInfo = cached.lookupWord ? buildDictBadgeInfo(cached.lookupWord) : null;
+        return res.json({ ...cached, dictInfo: liveDictInfo, cached: true });
       }
       const existing = inFlightExplain.get(cacheKey);
       if (existing) {
@@ -3058,6 +3993,27 @@ async function startServer() {
           provider,
           model: completion.usedModel,
         };
+        // Automatically cache newly explained English word metadata back into local SQLite base dictionary
+        if (lookupWord) {
+          try {
+            const resolved = ecdictDb.resolveWordOrLemma(lookupWord);
+            const canonical = resolved.canonicalWord || lookupWord.toLowerCase();
+            ecdictDb.upsertBaseWord({
+              word: canonical,
+              phoneticUk: phonetics.phoneticUk || undefined,
+              phoneticUs: phonetics.phoneticUs || undefined,
+              pos: payload.partOfSpeech ? payload.partOfSpeech.split(/\s+/)[0] : undefined,
+              translation: payload.alignedSpan && /[\u4e00-\u9fff]/.test(payload.alignedSpan) ? payload.alignedSpan : undefined,
+              etymologySummary: etymology?.summary || undefined,
+              etymologyMnemonic: etymology?.mnemonic || undefined,
+              cognates: etymology?.cognates?.length ? etymology.cognates : undefined,
+              examples: examples.length > 0 ? examples.slice(0, 2) : undefined,
+              source: resolved.record ? resolved.record.source : 'reader-explain',
+            });
+          } catch {
+            // non-fatal cache write-back
+          }
+        }
         explainCache.set(cacheKey, payload);
         return payload;
       })();
@@ -3065,7 +4021,8 @@ async function startServer() {
       inFlightExplain.set(cacheKey, task);
       try {
         const result = await task;
-        return res.json({ ...result, cached: false });
+        const liveDictInfo = result.lookupWord ? buildDictBadgeInfo(result.lookupWord) : null;
+        return res.json({ ...result, dictInfo: liveDictInfo, cached: false });
       } finally {
         inFlightExplain.delete(cacheKey);
       }
@@ -3420,6 +4377,7 @@ async function startServer() {
     const style = ALLOWED_STYLES.has(String(body.style)) ? String(body.style) : 'natural';
     const triggerMode = ALLOWED_TRIGGERS.has(String(body.triggerMode)) ? String(body.triggerMode) : 'icon';
     const theme = ALLOWED_THEMES.has(String(body.theme)) ? String(body.theme) : 'adaptive';
+    const popoverFontSize = Math.min(20, Math.max(12, Math.round(Number(body.popoverFontSize) || 14)));
     const deepseekThinking = sanitizeDeepSeekThinking(body.deepseekThinking);
     const qwenThinking = sanitizeQwenThinking(body.qwenThinking);
     const speakingRate = Math.min(1.4, Math.max(0.75, Number(body.speakingRate) || 1.0));
@@ -3450,6 +4408,7 @@ async function startServer() {
           style,
           triggerMode,
           theme,
+          popoverFontSize,
           deepseekThinking,
           qwenThinking,
           models: {
@@ -3507,30 +4466,35 @@ async function startServer() {
       }
     }
 
-    // Append pre-compressed offline vendor parsers (pdf.js + jszip) and stored PNG icons (0ms)
+    // Append pre-compressed offline vendor parsers (pdf.js + jszip), bundled offline ECDICT + 10 exam wordbooks, and stored PNG icons
     for (const vf of vendorEntries) {
       entries.push(vf);
+    }
+    const vocabBundle = getOfflineVocabPreparedZipEntries();
+    for (const vocabEntry of vocabBundle.entries) {
+      entries.push(vocabEntry);
     }
     for (const iconEntry of CRYSTAL_ICON_ZIP_ENTRIES) {
       entries.push(iconEntry);
     }
 
-    return assembleStandardZip(entries);
+    return { ...assembleStandardZip(entries), vocabStats: vocabBundle.stats };
   };
 
-  // Pre-warm ZIP caches asynchronously at startup so even the very first export completes in <1ms
+  // Pre-warm ZIP caches asynchronously at startup so even the very first export completes quickly
   void Promise.all([
     Promise.all(ALLOWED_EXTENSION_FILES.map((name) => readExtensionFileCached(name))),
     getVendorPreparedZipEntries(),
+    Promise.resolve().then(() => getOfflineVocabPreparedZipEntries()),
   ]).catch(() => {});
 
   const getExtensionVersion = async () => {
     try {
       const manifestFile = await readExtensionFileCached('manifest.json');
       const m = JSON.parse(manifestFile.content) as { version?: string };
-      return m.version || '1.6.1';
+      return m.version || '1.7.7';
     } catch {
-      return '1.6.1';
+      return '1.7.7';
     }
   };
 
@@ -3553,6 +4517,7 @@ async function startServer() {
         byteLength: built.buffer.length,
         crc32: built.crc32Hex,
         entryCount: built.entryCount,
+        vocabStats: built.vocabStats,
         base64: built.buffer.toString('base64'),
       });
     }
@@ -3564,6 +4529,9 @@ async function startServer() {
     res.setHeader('X-Lumina-Version', version);
     res.setHeader('X-Lumina-Zip-Size', String(built.buffer.length));
     res.setHeader('X-Lumina-Zip-Crc32', built.crc32Hex);
+    res.setHeader('X-Lumina-Vocab-Books', String(built.vocabStats.bookCount));
+    res.setHeader('X-Lumina-Vocab-Words', String(built.vocabStats.dictWordCount));
+    res.setHeader('X-Lumina-Vocab-Mappings', String(built.vocabStats.mappingCount));
     res.setHeader('Content-Length', String(built.buffer.length));
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     return res.status(200).send(built.buffer);

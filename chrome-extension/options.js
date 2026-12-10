@@ -350,6 +350,9 @@ function hydrateForm(s) {
   $('style').value = s.style;
   $('triggerMode').value = s.triggerMode;
   $('theme').value = s.theme;
+  const fs = Math.min(20, Math.max(12, Math.round(Number(s.popoverFontSize) || 14)));
+  if ($('popoverFontSize')) $('popoverFontSize').value = String(fs);
+  if ($('popoverFontSizeVal')) $('popoverFontSizeVal').textContent = `${fs} px`;
 
   $('geminiKey').value = s.apiKeys.gemini || '';
   $('geminiModel').value = s.models.gemini || 'gemini-3.1-flash-lite';
@@ -409,6 +412,7 @@ function collectForm() {
     style: $('style').value,
     triggerMode: $('triggerMode').value,
     theme: $('theme').value,
+    popoverFontSize: Math.min(20, Math.max(12, Math.round(Number($('popoverFontSize')?.value) || 14))),
     deepseekThinking: $('deepseekThinking').value || 'disabled',
     qwenThinking: $('qwenThinking').value || 'disabled',
     endpoints: {
@@ -606,6 +610,11 @@ rateInput.addEventListener('input', () => {
   rateVal.textContent = Number(rateInput.value).toFixed(2);
 });
 
+$('popoverFontSize')?.addEventListener('input', () => {
+  const fs = Math.min(20, Math.max(12, Math.round(Number($('popoverFontSize').value) || 14)));
+  if ($('popoverFontSizeVal')) $('popoverFontSizeVal').textContent = `${fs} px`;
+});
+
 chrome.storage.local.get('luminaSettings', (res) => {
   hydrateForm(mergeSettings(res?.luminaSettings || {}));
 });
@@ -622,6 +631,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
     const nextVal = changes.luminaSettings.newValue;
     if (nextVal.provider) $('provider').value = nextVal.provider;
     if (nextVal.targetLang) $('targetLang').value = nextVal.targetLang;
+    if (typeof nextVal.popoverFontSize === 'number' && $('popoverFontSize')) {
+      const fs = Math.min(20, Math.max(12, Math.round(nextVal.popoverFontSize)));
+      $('popoverFontSize').value = String(fs);
+      if ($('popoverFontSizeVal')) $('popoverFontSizeVal').textContent = `${fs} px`;
+    }
   }
 });
 

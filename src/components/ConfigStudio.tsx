@@ -679,6 +679,36 @@ export const ConfigStudio: React.FC<ConfigStudioProps> = React.memo(({
                   ))}
                 </div>
               </div>
+
+              {/* Popover Font Size Slider */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="studio-popover-font-size"
+                    className="text-xs font-medium text-slate-600 dark:text-slate-300"
+                  >
+                    划词弹窗字体大小
+                  </label>
+                  <span className="font-mono text-xs font-medium text-[#0071e3] dark:text-[#60aeff] tabular-nums">
+                    {config.popoverFontSize ?? 14} px
+                  </span>
+                </div>
+                <input
+                  id="studio-popover-font-size"
+                  type="range"
+                  min={12}
+                  max={20}
+                  step={1}
+                  value={config.popoverFontSize ?? 14}
+                  onChange={(e) => onChange({ popoverFontSize: Number(e.target.value) })}
+                  className="w-full accent-[#0071e3] cursor-pointer"
+                />
+                <div className="flex items-center justify-between text-[11px] text-slate-400 dark:text-slate-500">
+                  <span>12px 紧凑</span>
+                  <span>14px 默认</span>
+                  <span>20px 大字</span>
+                </div>
+              </div>
             </div>
 
             {/* Right Column: Multi-Engine Bilingual Voice Studio (Edge Neural TTS + Google Cloud TTS + Gemini-TTS) */}

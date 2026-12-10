@@ -13,12 +13,14 @@ import { PhoneticAccentStrip, WordEtymologyBlock } from './WordEtymologyBlock';
 import { BorderBeamOverlay, ElasticPillIndicator, useElasticPill } from './GlassMotionPrimitives';
 import { CrystalBookmarkIcon } from './CrystalBookmarkIcon';
 import { isVocabEligible } from '../lib/vocab';
+import { parseDefinitionLines, parseEcdictTags, type WordbookSummary } from '../lib/vocabPrefs';
 
 export interface PopoverAnchor {
   x: number;
   y: number;
   originX?: number;
   originY?: number;
+  rect?: DOMRect;
 }
 
 interface CrystalPopoverProps {
@@ -57,7 +59,14 @@ interface CrystalPopoverProps {
   onBackWordTrail?: () => void;
   vocabSaved?: boolean;
   vocabLookupCount?: number;
+  vocabHotCount?: number;
+  vocabDemoted?: boolean;
+  wordbooks?: WordbookSummary[];
+  defaultTargetBookId?: string;
   onToggleVocab?: () => void;
+  onToggleVocabInBook?: (bookId: string) => void;
+  onInspectInDict?: (word: string) => void;
+  popoverFontSize?: number;
 }
 
 const LANG_SHORT: Record<string, string> = {
@@ -178,15 +187,25 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
   onBackWordTrail,
   vocabSaved = false,
   vocabLookupCount = 0,
+  vocabHotCount = 0,
+  vocabDemoted = false,
+  wordbooks = [],
+  defaultTargetBookId = 'my-favorites',
   onToggleVocab,
+  onToggleVocabInBook,
+  onInspectInDict,
+  popoverFontSize = 14,
 }) => {
+  const baseFs = Math.min(20, Math.max(12, Math.round(Number(popoverFontSize) || 14)));
   const [copied, setCopied] = useState(false);
   const [justSavedAnim, setJustSavedAnim] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [bookPickerOpen, setBookPickerOpen] = useState(false);
   const [size, setSize] = useState<PopoverSize>(() => loadSavedPopoverSize());
   const copyTimerRef = useRef<number | null>(null);
   const saveAnimTimerRef = useRef<number | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const bookPickerRef = useRef<HTMLDivElement | null>(null);
   const outerRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const resizeHudRef = useRef<HTMLDivElement | null>(null);
@@ -215,20 +234,26 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
     if (outerRef.current) {
       outerRef.current.style.transform = 'translate3d(0px, 0px, 0px)';
     }
-    if (!visible) setMoreMenuOpen(false);
+    if (!visible) {
+      setMoreMenuOpen(false);
+      setBookPickerOpen(false);
+    }
   }, [anchor.x, anchor.y, visible]);
 
-  // Close overflow engine menu on outside pointerdown
+  // Close overflow engine menu & wordbook picker on outside pointerdown
   useEffect(() => {
-    if (!moreMenuOpen) return;
+    if (!moreMenuOpen && !bookPickerOpen) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+      if (moreMenuOpen && moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
         setMoreMenuOpen(false);
+      }
+      if (bookPickerOpen && bookPickerRef.current && !bookPickerRef.current.contains(e.target as Node)) {
+        setBookPickerOpen(false);
       }
     };
     window.addEventListener('pointerdown', onPointerDown, true);
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
-  }, [moreMenuOpen]);
+  }, [moreMenuOpen, bookPickerOpen]);
 
   // Keep popover cleanly inside viewport bottom when etymology expands
   useEffect(() => {
@@ -272,7 +297,7 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
         e.preventDefault();
         setMoreMenuOpen(false);
         onSwitchProvider(ALL_QUICK_PROVIDERS[idx]);
-      } else if ((e.key === 's' || e.key === 'S') && onToggleVocab && isVocabEligible(sourceText) && translatedText && !loading) {
+      } else if ((e.key === 's' || e.key === 'S') && onToggleVocab && isVocabEligible(sourceText, translatedText) && translatedText && !loading) {
         e.preventDefault();
         if (!vocabSaved) {
           setJustSavedAnim(true);
@@ -283,15 +308,16 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
           }, 360);
         }
         onToggleVocab();
-      } else if (e.key === 'Escape' && moreMenuOpen) {
+      } else if (e.key === 'Escape' && (moreMenuOpen || bookPickerOpen)) {
         e.preventDefault();
         e.stopImmediatePropagation();
         setMoreMenuOpen(false);
+        setBookPickerOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [visible, moreMenuOpen, onSwitchProvider, wordTrail.length, onBackWordTrail, onToggleVocab, sourceText, translatedText, loading, vocabSaved]);
+  }, [visible, moreMenuOpen, bookPickerOpen, onSwitchProvider, wordTrail.length, onBackWordTrail, onToggleVocab, sourceText, translatedText, loading, vocabSaved]);
 
   // Clean up any active drag/resize listener or timers on unmount
   useEffect(() => {
@@ -511,85 +537,145 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
             {/* State-driven orbiting border beam: visible strictly while translating or fetching audio */}
             <BorderBeamOverlay active={isBeamActive} />
 
-            {/* Header: draggable specular glass strip */}
+            {/* Header: draggable glass strip with compact single-deck controls */}
             <div
               onPointerDown={handleDragStart}
               title="按住拖动窗口位置"
-              className="relative z-10 shrink-0 flex items-center justify-between px-4 py-2.5 rounded-t-[24px] border-b border-slate-900/[0.06] dark:border-white/[0.09] cursor-grab active:cursor-grabbing select-none touch-none"
+              className="relative z-10 shrink-0 flex items-center justify-between gap-2 px-3 py-2 rounded-t-[24px] border-b border-slate-900/[0.06] dark:border-white/[0.09] cursor-grab active:cursor-grabbing select-none touch-none"
             >
-              <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 min-w-0">
-                {wordTrail.length > 0 && onBackWordTrail ? (
-                  <button
-                    type="button"
-                    onClick={onBackWordTrail}
-                    title={`返回上一个词：${wordTrail[wordTrail.length - 1]}`}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 -ml-1 rounded-md text-slate-700 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:text-slate-200 dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <ArrowLeft className="w-3 h-3 shrink-0" />
-                    <span className="max-w-[92px] truncate font-medium">{wordTrail[wordTrail.length - 1]}</span>
-                  </button>
-                ) : (
-                  <span className="font-display font-semibold text-slate-950 dark:text-white tracking-tight whitespace-nowrap shrink-0">
-                    Lumina
-                  </span>
-                )}
-                <span aria-hidden="true">·</span>
+              {wordTrail.length > 0 && onBackWordTrail ? (
+                <button
+                  type="button"
+                  onClick={onBackWordTrail}
+                  title={`返回上一个词：${wordTrail[wordTrail.length - 1]}`}
+                  className="inline-flex items-center gap-1 text-xs text-slate-700 hover:text-[#0071e3] dark:text-slate-200 dark:hover:text-[#60aeff] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <ArrowLeft className="w-3 h-3 shrink-0" />
+                  <span className="max-w-[96px] truncate font-medium">{wordTrail[wordTrail.length - 1]}</span>
+                </button>
+              ) : (
+                <span className="font-display text-xs font-semibold text-slate-950 dark:text-white tracking-tight whitespace-nowrap shrink-0">
+                  Lumina
+                  {elapsedMs !== null && !loading ? (
+                    <span className="ml-1.5 font-mono font-normal tabular-nums text-[10.5px] text-slate-400 dark:text-slate-500">
+                      {elapsedMs}ms
+                    </span>
+                  ) : null}
+                </span>
+              )}
+
+              {/* Unified Compact Action Deck */}
+              <div
+                ref={bookPickerRef}
+                role="toolbar"
+                aria-label="翻译窗口快捷工具栏"
+                className="relative flex items-center gap-0.5 shrink-0"
+              >
                 <button
                   type="button"
                   onClick={onSwapDirection}
                   disabled={loading}
                   title="一键中英文互译切换"
                   aria-label="一键中英文互译切换"
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-slate-700 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:text-slate-200 dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45"
+                  className="inline-flex items-center gap-0.5 h-6 px-1.5 rounded-md text-[11px] font-medium text-slate-600 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:text-slate-300 dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45"
                 >
                   <span>{LANG_SHORT[sourceLang] || 'EN'}</span>
-                  <ArrowLeftRight className="w-3 h-3 opacity-80" />
+                  <ArrowLeftRight className="w-2.5 h-2.5 opacity-80" />
                   <span>{LANG_SHORT[targetLang] || '中文'}</span>
                 </button>
-                {elapsedMs !== null && !loading && (
+                {onToggleVocab && isVocabEligible(sourceText, translatedText) && (
                   <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums text-[11px] text-slate-400 dark:text-slate-500 whitespace-nowrap shrink-0">
-                      {elapsedMs}ms
-                    </span>
-                  </>
-                )}
-                {vocabSaved && vocabLookupCount >= 2 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums text-[11px] text-[#0071e3] dark:text-[#60aeff] whitespace-nowrap shrink-0">
-                      已查 {vocabLookupCount} 次
-                    </span>
-                  </>
-                )}
-              </div>
-
-              <div className="flex items-center gap-0.5 shrink-0">
-                {onToggleVocab && isVocabEligible(sourceText) && (
-                  <button
-                    type="button"
-                    disabled={loading || !translatedText}
-                    onClick={() => {
-                      if (!vocabSaved) {
-                        setJustSavedAnim(true);
-                        if (saveAnimTimerRef.current !== null) window.clearTimeout(saveAnimTimerRef.current);
-                        saveAnimTimerRef.current = window.setTimeout(() => {
-                          saveAnimTimerRef.current = null;
-                          setJustSavedAnim(false);
-                        }, 360);
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!vocabSaved) {
+                          setJustSavedAnim(true);
+                          if (saveAnimTimerRef.current !== null) window.clearTimeout(saveAnimTimerRef.current);
+                          saveAnimTimerRef.current = window.setTimeout(() => {
+                            saveAnimTimerRef.current = null;
+                            setJustSavedAnim(false);
+                          }, 360);
+                        }
+                        onToggleVocab();
+                      }}
+                      title={
+                        vocabSaved
+                          ? `已收入单词本${vocabLookupCount >= 2 ? `（已查 ${vocabLookupCount} 次）` : ''} · 点击快速移除（快捷键 S）`
+                          : vocabHotCount >= 3
+                            ? `7 天内已查 ${vocabHotCount} 次 · 点击收入单词本（快捷键 S）`
+                            : '一键收入当前词本（快捷键 S）'
                       }
-                      onToggleVocab();
-                    }}
-                    title={vocabSaved ? '已收入水晶单词本（点击移除 · 快捷键 S）' : '收入水晶单词本（快捷键 S）'}
-                    aria-label={vocabSaved ? '已收入水晶单词本' : '收入水晶单词本'}
-                    className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-all duration-150 cursor-pointer disabled:opacity-35 ${
-                      vocabSaved
-                        ? 'bg-sky-500/[0.12] dark:bg-sky-400/[0.18] ring-1 ring-sky-500/25'
-                        : 'text-slate-400 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09]'
-                    } ${justSavedAnim ? 'scale-115' : 'scale-100'}`}
-                  >
-                    <CrystalBookmarkIcon filled={vocabSaved} className="w-[15px] h-[15px]" />
-                  </button>
+                      aria-label={vocabSaved ? '已收入单词本' : '收入单词本'}
+                      className={`w-6 h-6 rounded-md inline-flex items-center justify-center transition-all duration-150 cursor-pointer ${
+                        vocabSaved
+                          ? 'bg-sky-500/[0.12] dark:bg-sky-400/[0.18]'
+                          : vocabHotCount >= 3
+                            ? 'text-[#0284c7] dark:text-[#38bdf8] bg-sky-500/[0.08]'
+                            : 'text-slate-400 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09]'
+                      } ${justSavedAnim ? 'scale-115' : 'scale-100'}`}
+                    >
+                      <CrystalBookmarkIcon filled={vocabSaved} className="w-[14px] h-[14px]" />
+                    </button>
+                    {wordbooks.length > 1 && onToggleVocabInBook && (
+                      <button
+                        type="button"
+                        onClick={() => setBookPickerOpen((v) => !v)}
+                        title="选择收藏到指定单词本"
+                        aria-label="选择收藏到指定单词本"
+                        aria-expanded={bookPickerOpen}
+                        className="w-4 h-6 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09] transition-colors cursor-pointer"
+                      >
+                        <ChevronDown className={`w-3 h-3 transition-transform ${bookPickerOpen ? 'rotate-180' : ''}`} />
+                      </button>
+                    )}
+                    <AnimatePresence>
+                      {bookPickerOpen && wordbooks.length > 0 && onToggleVocabInBook && (
+                        <motion.div
+                          initial={{ opacity: 0, scale: 0.94, y: -4 }}
+                          animate={{ opacity: 1, scale: 1, y: 0 }}
+                          exit={{ opacity: 0, scale: 0.95, y: -4 }}
+                          transition={{ duration: 0.14 }}
+                          className="crystal-popover absolute right-0 top-7 z-40 w-56 rounded-2xl p-2 text-[12px]"
+                        >
+                          <div className="px-2 py-1 text-[10.5px] font-medium text-slate-400 dark:text-slate-500 flex items-center justify-between">
+                            <span>
+                              收藏到单词本
+                              {wordInsights?.dictInfo?.matchedViaLemma
+                                ? `（原形 ${wordInsights.dictInfo.canonicalWord}）`
+                                : ''}
+                            </span>
+                          </div>
+                          <div className="max-h-52 overflow-y-auto crystal-scroll divide-y divide-slate-900/[0.05] dark:divide-white/[0.06]">
+                            {wordbooks.map((book) => {
+                              const memberIds = wordInsights?.dictInfo?.inBooks?.map((b) => b.id) || [];
+                              const isInBook =
+                                memberIds.includes(book.id) ||
+                                (book.id === defaultTargetBookId && vocabSaved && memberIds.length === 0);
+                              return (
+                                <button
+                                  key={book.id}
+                                  type="button"
+                                  onClick={() => onToggleVocabInBook(book.id)}
+                                  className="w-full px-2 py-1.5 flex items-center justify-between gap-2 text-left rounded-lg hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+                                >
+                                  <span className="truncate text-slate-700 dark:text-slate-200">
+                                    {book.name}
+                                  </span>
+                                  {isInBook ? (
+                                    <Check className="w-3.5 h-3.5 text-[#0071e3] dark:text-[#60aeff] shrink-0" />
+                                  ) : (
+                                    <span className="text-[10.5px] text-slate-400 shrink-0 tabular-nums">
+                                      {book.totalCount}
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </>
                 )}
                 {sourceText.trim() && (
                   <a
@@ -598,7 +684,7 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                     rel="noopener noreferrer"
                     title="前往网页版有道词典查询"
                     aria-label="前往网页版有道词典查询"
-                    className="w-7 h-7 rounded-lg inline-flex items-center justify-center bg-[#e11d48]/[0.1] text-[#e11d48] hover:bg-[#e11d48]/[0.18] dark:bg-[#fb7185]/[0.16] dark:text-[#fb7185] dark:hover:bg-[#fb7185]/[0.26] transition-colors cursor-pointer"
+                    className="w-6 h-6 rounded-md inline-flex items-center justify-center bg-[#e11d48]/[0.1] text-[#e11d48] hover:bg-[#e11d48]/[0.18] dark:bg-[#fb7185]/[0.16] dark:text-[#fb7185] dark:hover:bg-[#fb7185]/[0.26] transition-colors cursor-pointer"
                   >
                     <BookOpen className="w-3.5 h-3.5" strokeWidth={2} />
                   </a>
@@ -608,7 +694,7 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                   onClick={onTogglePin}
                   title={pinned ? '取消固定' : '固定卡片'}
                   aria-label={pinned ? '取消固定' : '固定卡片'}
-                  className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors cursor-pointer ${
+                  className={`w-6 h-6 rounded-md inline-flex items-center justify-center transition-colors cursor-pointer ${
                     pinned
                       ? 'bg-[#0071e3]/14 text-[#0071e3] dark:bg-[#3898ff]/22 dark:text-[#60aeff]'
                       : 'text-slate-400 hover:text-slate-800 hover:bg-slate-900/[0.05] dark:hover:text-white dark:hover:bg-white/[0.09]'
@@ -622,7 +708,7 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                   disabled={!translatedText}
                   title="复制译文"
                   aria-label="复制译文"
-                  className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-slate-800 hover:bg-slate-900/[0.05] dark:hover:text-white dark:hover:bg-white/[0.09] disabled:opacity-35 transition-colors cursor-pointer"
+                  className="w-6 h-6 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-slate-800 hover:bg-slate-900/[0.05] dark:hover:text-white dark:hover:bg-white/[0.09] disabled:opacity-35 transition-colors cursor-pointer"
                 >
                   {copied ? <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                 </button>
@@ -631,7 +717,7 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                   onClick={onOpenSettings}
                   title="前往模型与语音设置"
                   aria-label="前往模型与语音设置"
-                  className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-slate-800 hover:bg-slate-900/[0.05] dark:hover:text-white dark:hover:bg-white/[0.09] transition-colors cursor-pointer"
+                  className="w-6 h-6 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-slate-800 hover:bg-slate-900/[0.05] dark:hover:text-white dark:hover:bg-white/[0.09] transition-colors cursor-pointer"
                 >
                   <Settings className="w-3.5 h-3.5" />
                 </button>
@@ -640,23 +726,26 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                   onClick={onClose}
                   title="关闭 (Esc)"
                   aria-label="关闭翻译卡片"
-                  className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-slate-800 hover:bg-slate-900/[0.05] dark:hover:text-white dark:hover:bg-white/[0.09] transition-colors cursor-pointer"
+                  className="w-6 h-6 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-slate-800 hover:bg-slate-900/[0.05] dark:hover:text-white dark:hover:bg-white/[0.09] transition-colors cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>
 
-            {/* Body: Original + Translated with independent TTS speaker icons */}
+            {/* Body: Original + Translated + Complete Single-Word Info (POS, Meanings, Etymology, Examples) */}
             <div
-              className={`relative z-10 flex-1 min-h-0 px-4 py-3.5 space-y-3 overflow-y-auto ${
-                size.height ? '' : 'max-h-[340px]'
+              className={`relative z-10 flex-1 min-h-0 px-4 py-3 space-y-2.5 overflow-y-auto ${
+                size.height ? '' : 'max-h-[420px]'
               }`}
             >
               {/* Source text row + US-first dual phonetics for single English word */}
               <div className="space-y-1">
                 <div className="flex items-start justify-between gap-2.5">
-                  <p className="text-[13.5px] leading-relaxed text-slate-600 dark:text-slate-300 break-words flex-1">
+                  <p
+                    style={{ fontSize: `${Math.max(11, baseFs - 0.5)}px` }}
+                    className="leading-relaxed text-slate-700 dark:text-slate-200 font-medium break-words flex-1"
+                  >
                     {sourceText}
                   </p>
                   <VoiceButton
@@ -679,12 +768,64 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                     compact
                   />
                 )}
+                {/* Quiet SQLite ECDICT metadata strip (lemma, POS summary, exam tags, wordbook membership) */}
+                {wordInsights?.dictInfo && (() => {
+                  const di = wordInsights.dictInfo;
+                  const tags = parseEcdictTags(di.tag);
+                  const metaParts: string[] = [];
+                  if (di.matchedViaLemma) metaParts.push(`原形 ${di.canonicalWord}`);
+                  if (di.pos) metaParts.push(di.pos);
+                  if (tags.length > 0) metaParts.push(tags.slice(0, 4).map((t) => t.label).join(' / '));
+                  if (di.collins && di.collins > 0) metaParts.push(`柯林斯 ${'★'.repeat(Math.min(5, di.collins))}`);
+                  if (di.oxford === 1) metaParts.push('牛津 3000');
+                  const hasBooks = di.inBooks && di.inBooks.length > 0;
+                  if (metaParts.length === 0 && !hasBooks && !vocabDemoted && !di.demotedFromMastered) {
+                    return null;
+                  }
+                  return (
+                    <div className="pt-0.5 space-y-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                      {metaParts.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                          {metaParts.map((part, i) => (
+                            <React.Fragment key={i}>
+                              {i > 0 && <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>}
+                              <span
+                                className={
+                                  part.startsWith('原形 ')
+                                    ? 'text-[#0071e3] dark:text-[#60aeff] font-medium'
+                                    : ''
+                                }
+                              >
+                                {part}
+                              </span>
+                            </React.Fragment>
+                          ))}
+                        </div>
+                      )}
+                      {(hasBooks || vocabDemoted || di.demotedFromMastered) && (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          {hasBooks && (
+                            <span className="text-emerald-700 dark:text-emerald-400 truncate">
+                              已收录：{di.inBooks.slice(0, 3).map((b) => b.name).join(' / ')}
+                              {di.inBooks.length > 3 ? ` 等 ${di.inBooks.length} 本` : ''}
+                            </span>
+                          )}
+                          {(vocabDemoted || di.demotedFromMastered) && (
+                            <span className="text-amber-600 dark:text-amber-400 font-medium">
+                              复查已退回待复习
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="h-px bg-gradient-to-r from-transparent via-slate-900/[0.09] dark:via-white/[0.12] to-transparent" />
 
               {/* Translated text row */}
-              <div className="flex items-start justify-between gap-2.5 min-h-[44px]">
+              <div className="flex items-start justify-between gap-2.5 min-h-[38px]">
                 <div className="flex-1 min-w-0">
                   {loading ? (
                     <div className="space-y-2 py-1" aria-busy="true" aria-label="正在翻译">
@@ -717,7 +858,10 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                       )}
                     </div>
                   ) : (
-                    <p className="text-[15px] leading-[1.65] font-medium text-slate-950 dark:text-white break-words whitespace-pre-wrap">
+                    <p
+                      style={{ fontSize: `${baseFs + 0.5}px` }}
+                      className="leading-[1.6] font-medium text-slate-950 dark:text-white break-words whitespace-pre-wrap"
+                    >
                       {translatedText}
                     </p>
                   )}
@@ -733,18 +877,76 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                 />
               </div>
 
-              {/* Single-line collapsible etymology & cognate navigation (zero extra AI token when folded) */}
+              {/* Complete Single-Word POS & Multi-Sense Definitions (Chinese + English) */}
+              {wordInsights?.dictInfo && (wordInsights.dictInfo.translation || wordInsights.dictInfo.definition) && (() => {
+                const zhLines = parseDefinitionLines(wordInsights.dictInfo.translation || '');
+                const enLines = parseDefinitionLines(wordInsights.dictInfo.definition || '').slice(0, 2);
+                if (zhLines.length === 0 && enLines.length === 0) return null;
+                return (
+                  <div
+                    style={{ fontSize: `${Math.max(11, baseFs - 1.5)}px` }}
+                    className="pt-2 border-t border-slate-900/[0.06] dark:border-white/[0.08] space-y-1 leading-relaxed"
+                  >
+                    {zhLines.slice(0, 5).map((item, idx) => (
+                      <div key={`zh-${idx}`} className="flex items-baseline gap-1.5 text-slate-700 dark:text-slate-200">
+                        {item.pos ? (
+                          <span className="font-mono text-[0.85em] font-semibold text-[#0071e3] dark:text-[#60aeff] shrink-0">
+                            {item.pos}
+                          </span>
+                        ) : null}
+                        <span className="break-words">{item.text}</span>
+                      </div>
+                    ))}
+                    {enLines.length > 0 && (
+                      <div className="pt-0.5 text-[0.92em] text-slate-500 dark:text-slate-400 space-y-0.5">
+                        {enLines.map((item, idx) => (
+                          <div key={`en-${idx}`} className="flex items-baseline gap-1.5">
+                            {item.pos ? (
+                              <span className="font-mono text-[0.85em] text-slate-400 dark:text-slate-500 shrink-0">
+                                {item.pos}
+                              </span>
+                            ) : null}
+                            <span className="break-words">{item.text}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Etymology & Morpheme Memory Section */}
               {wordInsights?.etymologyEligible && onToggleEtymology && onSelectCognate && (
-                <WordEtymologyBlock
-                  word={wordInsights.word}
-                  eligible={wordInsights.etymologyEligible}
-                  expanded={etymologyExpanded}
-                  loading={etymologyLoading}
-                  etymology={wordInsights.etymology}
-                  onToggleExpand={onToggleEtymology}
-                  onSelectCognate={onSelectCognate}
-                  variant="popover"
-                />
+                <div style={{ fontSize: `${Math.max(11, baseFs - 2)}px` }}>
+                  <WordEtymologyBlock
+                    word={wordInsights.word}
+                    eligible={wordInsights.etymologyEligible}
+                    expanded={etymologyExpanded}
+                    loading={etymologyLoading}
+                    etymology={wordInsights.etymology}
+                    onToggleExpand={onToggleEtymology}
+                    onSelectCognate={onSelectCognate}
+                    variant="popover"
+                  />
+                </div>
+              )}
+
+              {/* Bilingual Example Sentence for Single Word */}
+              {wordInsights?.exampleSentence && (
+                <div
+                  style={{ fontSize: `${Math.max(11, baseFs - 1.5)}px` }}
+                  className="pt-2 border-t border-slate-900/[0.06] dark:border-white/[0.08] space-y-0.5 leading-relaxed"
+                >
+                  <div className="text-[11px] font-medium text-slate-400 dark:text-slate-500">例句</div>
+                  <p className="text-slate-700 dark:text-slate-200 break-words">
+                    {wordInsights.exampleSentence}
+                  </p>
+                  {wordInsights.exampleSentenceZh && (
+                    <p className="text-[0.93em] text-slate-500 dark:text-slate-400 break-words">
+                      {wordInsights.exampleSentenceZh}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
 
@@ -879,14 +1081,37 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                 </div>
               </div>
               <span
-                className={`text-[11px] truncate max-w-[148px] ${
-                  fallbackNotice
-                    ? 'text-amber-600 dark:text-amber-300 font-medium'
-                    : 'text-slate-400 dark:text-slate-500'
-                }`}
+                role="link"
+                tabIndex={0}
+                onClick={() => {
+                  const target =
+                    wordInsights?.dictInfo?.canonicalWord ||
+                    wordInsights?.word ||
+                    sourceText.trim();
+                  if (target && onInspectInDict) {
+                    onInspectInDict(target);
+                  } else {
+                    document.getElementById('vocab')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    const target =
+                      wordInsights?.dictInfo?.canonicalWord ||
+                      wordInsights?.word ||
+                      sourceText.trim();
+                    if (target && onInspectInDict) {
+                      onInspectInDict(target);
+                    } else {
+                      document.getElementById('vocab')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }
+                  }
+                }}
+                className="text-[11px] text-slate-500 dark:text-slate-400 cursor-pointer shrink-0 select-none"
                 title={fallbackNotice || `${modelLabel} · ${ttsEngineLabel}`}
               >
-                {fallbackNotice || ttsEngineLabel}
+                单词本
               </span>
             </div>
 

@@ -38,6 +38,7 @@ export interface ExtensionConfig {
   style: TranslationStyle;
   triggerMode: TriggerMode;
   theme: CrystalTheme;
+  popoverFontSize: number;
   ttsEngine: TtsEngineId;
   edgeVoice: string;
   geminiTtsModel: string;
@@ -82,17 +83,46 @@ export interface WordEtymology {
   source?: 'ai' | 'local';
 }
 
+export interface WordDictBookMembership {
+  id: string;
+  name: string;
+  status: VocabStatus;
+  lookupCount: number;
+}
+
+export interface WordDictBadgeInfo {
+  canonicalWord: string;
+  matchedViaLemma?: boolean;
+  inflectedFrom?: string;
+  pos?: string;
+  tag?: string;
+  bnc?: number;
+  frq?: number;
+  collins?: number;
+  oxford?: 0 | 1;
+  exchange?: string;
+  definition?: string;
+  translation?: string;
+  inBooks: WordDictBookMembership[];
+  fromLocalSqlite: boolean;
+  demotedFromMastered?: boolean;
+}
+
 export interface WordInsightsResult {
   word: string;
   phoneticUk: string;
   phoneticUs: string;
+  quickTranslation?: string;
+  exampleSentence?: string;
+  exampleSentenceZh?: string;
   etymology: WordEtymology | null;
   etymologyEligible: boolean;
   cached?: boolean;
+  dictInfo?: WordDictBadgeInfo | null;
 }
 
 export type VocabStatus = 'new' | 'learning' | 'mastered';
-export type VocabSrsGrade = 'hard' | 'good' | 'easy';
+export type VocabSrsGrade = 'again' | 'hard' | 'good' | 'easy';
 
 export interface VocabEntry {
   id: string;
@@ -101,9 +131,13 @@ export interface VocabEntry {
   phoneticUs?: string;
   phoneticUk?: string;
   contextSentence?: string;
+  contextSentenceZh?: string;
   sourceTitle?: string;
   sourceUrl?: string;
+  sourceDomain?: string;
   etymologySummary?: string;
+  etymologyMnemonic?: string;
+  tags?: string[];
   status: VocabStatus;
   lookupCount: number;
   reviewCount: number;

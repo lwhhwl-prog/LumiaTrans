@@ -1,4 +1,4 @@
-// Lumina Translate v1.6.1 — Standalone Bilingual Document Reader Controller
+// Lumina Translate v1.6.5 — Standalone Bilingual Document Reader Controller
 // 100% XSS-safe DOM rendering (textContent only), bidirectional highlight, contextual deep explain & TTS
 
 let settings = { ...globalThis.LUMINA_DEFAULTS };
@@ -770,6 +770,7 @@ function stepBackExplainTrail() {
     explainPos.style.display = 'none';
   }
   explainYoudaoLink.href = `https://dict.youdao.com/w/${encodeURIComponent(prev.data.alignedSpan || prev.params.selectedText)}/`;
+  updateExplainVocabButton();
   renderExplainCardBody(prev.data, prev.params);
   if (prev.data.alignedSpan && prev.params.sentenceId) {
     spotlight = {
@@ -1094,6 +1095,7 @@ async function openExplainPopover(params) {
     explainPos.style.display = 'inline-block';
   }
   explainYoudaoLink.href = `https://dict.youdao.com/w/${encodeURIComponent(data.alignedSpan || params.selectedText)}/`;
+  updateExplainVocabButton();
   renderExplainCardBody(data, params);
 
   if (data.alignedSpan && params.sentenceId && !params.standaloneWord) {
@@ -1239,6 +1241,195 @@ if (openVocabBtn) {
   openVocabBtn.addEventListener('click', () => chrome.runtime.sendMessage({ type: 'LUMINA_OPEN_VOCAB' }));
 }
 openOptionsBtn.addEventListener('click', () => chrome.runtime.openOptionsPage());
+
+// Prism Crystal Vocabulary Bookmark inside Document Reader Explain Popover
+const explainVocabBtn = document.getElementById('explainVocabBtn');
+const readerVocabMap = new Map();
+
+function normalizeReaderVocabKey(text) {
+  return String(text || '')
+    .trim()
+    .replace(/^[\s"'`“”‘’.,!?;:()[\]{}<>]+|[\s"'`“”‘’.,!?;:()[\]{}<>]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+const READER_CJK_RE = /[\u3400-\u9FFF\uF900-\uFAFF]/;
+
+function isReaderVocabEligible(text) {
+  const cleaned = normalizeReaderVocabKey(text);
+  if (!cleaned || cleaned.length > 64 || /[\r\n]/.test(cleaned)) return false;
+  if (READER_CJK_RE.test(cleaned) || !/[a-z]/i.test(cleaned)) return false;
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  return words.length >= 1 && words.length <= 6;
+}
+
+function createReaderCrystalSvg(filled) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', '15');
+  svg.setAttribute('height', '15');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  if (filled) {
+    const defs = document.createElementNS(ns, 'defs');
+    const g1 = document.createElementNS(ns, 'linearGradient');
+    const gid = `rdCryst_${Math.random().toString(36).slice(2, 7)}`;
+    g1.setAttribute('id', gid);
+    g1.setAttribute('x1', '6');
+    g1.setAttribute('y1', '2');
+    g1.setAttribute('x2', '18');
+    g1.setAttribute('y2', '22');
+    g1.setAttribute('gradientUnits', 'userSpaceOnUse');
+    [['0%', '#38BDF8'], ['52%', '#3B82F6'], ['100%', '#6366F1']].forEach(([off, col]) => {
+      const s = document.createElementNS(ns, 'stop');
+      s.setAttribute('offset', off);
+      s.setAttribute('stop-color', col);
+      g1.appendChild(s);
+    });
+    defs.appendChild(g1);
+    svg.appendChild(defs);
+    const body = document.createElementNS(ns, 'path');
+    body.setAttribute('d', 'M12 2L17.8 7.3V16.7L12 22L6.2 16.7V7.3L12 2Z');
+    body.setAttribute('fill', `url(#${gid})`);
+    const facet = document.createElementNS(ns, 'path');
+    facet.setAttribute('d', 'M12 6.5L14.7 8.6V15.4L12 17.4L9.3 15.4V8.6L12 6.5Z');
+    facet.setAttribute('fill', '#FFFFFF');
+    facet.setAttribute('fill-opacity', '0.32');
+    const dot = document.createElementNS(ns, 'circle');
+    dot.setAttribute('cx', '9.6');
+    dot.setAttribute('cy', '8.7');
+    dot.setAttribute('r', '1.1');
+    dot.setAttribute('fill', '#FFFFFF');
+    dot.setAttribute('fill-opacity', '0.88');
+    svg.append(body, facet, dot);
+  } else {
+    const outer = document.createElementNS(ns, 'path');
+    outer.setAttribute('d', 'M12 2.4L17.6 7.5V16.5L12 21.6L6.4 16.5V7.5L12 2.4Z');
+    outer.setAttribute('stroke', 'currentColor');
+    outer.setAttribute('stroke-width', '1.65');
+    outer.setAttribute('stroke-linejoin', 'round');
+    const inner = document.createElementNS(ns, 'path');
+    inner.setAttribute('d', 'M12 6.8L14.6 8.8V15.2L12 17.2L9.4 15.2V8.8L12 6.8Z');
+    inner.setAttribute('stroke', 'currentColor');
+    inner.setAttribute('stroke-width', '1.1');
+    inner.setAttribute('stroke-opacity', '0.6');
+    inner.setAttribute('stroke-linejoin', 'round');
+    svg.append(outer, inner);
+  }
+  return svg;
+}
+
+function getCurrentExplainVocabCandidate() {
+  if (!currentExplainState?.data) return null;
+  const { data, params } = currentExplainState;
+  const lookupWord = getExplainLookupEnglishWord(data, params);
+  const candidates = [lookupWord, data.word, data.alignedSpan, params?.selectedText]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
+  const word = candidates.find((c) => isReaderVocabEligible(c)) || '';
+  if (!word) return null;
+
+  let translation = String(data.contextualMeaning || '').trim();
+  if (!translation || normalizeReaderVocabKey(translation) === normalizeReaderVocabKey(word)) {
+    const zhFallback = [params?.selectedText, data.alignedSpan, data.word]
+      .map((v) => String(v || '').trim())
+      .find((v) => v && READER_CJK_RE.test(v));
+    translation = zhFallback || '';
+  }
+
+  const etymParts = Array.isArray(data.etymology?.parts)
+    ? data.etymology.parts
+        .map((p) => {
+          const t = p.text || p.part || '';
+          const g = p.gloss || p.meaning || '';
+          return g ? `${t}(${g})` : t;
+        })
+        .filter(Boolean)
+        .join(' + ')
+    : '';
+  const etymMnemonic = String(data.etymology?.mnemonic || '').trim().slice(0, 220);
+
+  const sentenceA = String(params?.sentenceText || '').trim();
+  const sentenceB = String(params?.pairedSentenceText || '').trim();
+  let contextSentence = '';
+  let contextSentenceZh = '';
+  if (sentenceA && !READER_CJK_RE.test(sentenceA) && /[a-z]/i.test(sentenceA)) {
+    contextSentence = sentenceA;
+    if (sentenceB && READER_CJK_RE.test(sentenceB)) contextSentenceZh = sentenceB;
+  } else if (sentenceB && !READER_CJK_RE.test(sentenceB) && /[a-z]/i.test(sentenceB)) {
+    contextSentence = sentenceB;
+    if (sentenceA && READER_CJK_RE.test(sentenceA)) contextSentenceZh = sentenceA;
+  }
+  if (!contextSentence && data.examples?.[0]?.en) {
+    contextSentence = String(data.examples[0].en).trim();
+    if (data.examples[0].zh) contextSentenceZh = String(data.examples[0].zh).trim();
+  }
+  const docTitle = (currentDoc?.name || currentDoc?.title || '双语文档阅读器').trim().slice(0, 120);
+  return {
+    word,
+    translation: translation.slice(0, 320),
+    phoneticUs: data.phoneticUs || '',
+    phoneticUk: data.phoneticUk || '',
+    etymologySummary: etymParts.slice(0, 220),
+    etymologyMnemonic: etymMnemonic,
+    contextSentence: contextSentence.slice(0, 320),
+    contextSentenceZh: contextSentenceZh.slice(0, 320),
+    sourceTitle: docTitle,
+    sourceUrl: '',
+    tags: ['文档精读']
+  };
+}
+
+function updateExplainVocabButton() {
+  if (!explainVocabBtn) return;
+  const candidate = getCurrentExplainVocabCandidate();
+  if (!candidate) {
+    explainVocabBtn.style.display = 'none';
+    return;
+  }
+  const key = normalizeReaderVocabKey(candidate.word);
+  const saved = readerVocabMap.has(key);
+  explainVocabBtn.style.display = 'inline-flex';
+  explainVocabBtn.setAttribute('aria-pressed', saved ? 'true' : 'false');
+  explainVocabBtn.title = saved ? '已收入单词本 · 点击取消（快捷键 S）' : '收入单词本并关联当前文档（快捷键 S）';
+  explainVocabBtn.style.background = saved ? 'rgba(56, 189, 248, 0.14)' : '';
+  explainVocabBtn.replaceChildren(createReaderCrystalSvg(saved));
+}
+
+async function toggleExplainWordInVocab() {
+  const candidate = getCurrentExplainVocabCandidate();
+  if (!candidate) return;
+  const res = await sendRuntimeMessage({ type: 'LUMINA_VOCAB_TOGGLE', payload: candidate });
+  if (!res?.ok) return;
+  const key = normalizeReaderVocabKey(candidate.word);
+  if (res.data?.saved && res.data.entry) {
+    readerVocabMap.set(key, res.data.entry);
+    showBanner(`已将「${candidate.word}」收入单词本并关联当前文档`);
+  } else {
+    readerVocabMap.delete(key);
+    showBanner(`已将「${candidate.word}」移出单词本`);
+  }
+  updateExplainVocabButton();
+}
+
+explainVocabBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  void toggleExplainWordInVocab();
+});
+
+window.addEventListener('keydown', (e) => {
+  if (!explainCard.classList.contains('is-open')) return;
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 's' || e.key === 'S')) {
+    const candidate = getCurrentExplainVocabCandidate();
+    if (candidate) {
+      e.preventDefault();
+      void toggleExplainWordInVocab();
+    }
+  }
+});
 
 // Pop-out / Dock toggle: detach current tab into a freely movable & resizable native OS popup window
 async function syncPopoutButtonState() {
@@ -1611,7 +1802,7 @@ window.addEventListener('drop', (e) => {
 
 // Boot: load user settings & check for pending file handoff or ?sourceUrl=
 async function boot() {
-  const stored = await chrome.storage.local.get(['luminaSettings', 'luminaEtymologyExpanded']);
+  const stored = await chrome.storage.local.get(['luminaSettings', 'luminaEtymologyExpanded', 'luminaVocab']);
   if (stored?.luminaSettings) {
     settings = {
       ...settings,
@@ -1622,6 +1813,9 @@ async function boot() {
   }
   if (typeof stored?.luminaEtymologyExpanded === 'boolean') {
     etymologyExpanded = stored.luminaEtymologyExpanded;
+  }
+  if (Array.isArray(stored?.luminaVocab)) {
+    readerVocabMap = new Map(stored.luminaVocab.filter((e) => e && e.id).map((e) => [e.id, e]));
   }
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
@@ -1639,6 +1833,12 @@ async function boot() {
         etymologyExpanded = changes.luminaEtymologyExpanded.newValue;
         if (currentExplainState) {
           renderExplainCardBody(currentExplainState.data, currentExplainState.params);
+        }
+      }
+      if (Array.isArray(changes.luminaVocab?.newValue)) {
+        readerVocabMap = new Map(changes.luminaVocab.newValue.filter((e) => e && e.id).map((e) => [e.id, e]));
+        if (currentExplainState?.params?.term) {
+          updateExplainVocabButton(currentExplainState.params.term);
         }
       }
     });

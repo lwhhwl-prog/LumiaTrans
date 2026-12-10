@@ -2,6 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 import { SelectionStage } from './components/SelectionStage';
 import { CrystalPopover, type PopoverAnchor } from './components/CrystalPopover';
+import type { ReaderVocabSavePayload } from './components/DocumentReader';
 import { ElasticPillIndicator, useElasticPill } from './components/GlassMotionPrimitives';
 
 const preloadDocumentReader = () => import('./components/DocumentReader');
@@ -44,15 +45,34 @@ import {
   subscribeEtymologyExpandedPref,
 } from './lib/wordLookup';
 import {
-  STARTER_DEMO_VOCAB,
-  applyVocabSrsGrade,
+  deriveSourceDomain,
+  formatEtymologyForVocab,
+  getStudioRecentLookupCount,
+  hasCjk,
   isVocabEligible,
+  isVocabEntryIncomplete,
   loadStudioVocab,
   loadVocabHighlightEnabled,
   normalizeVocabKey,
+  recordStudioLookupHistory,
+  resolveEnglishVocabPair,
+  sanitizeVocabTags,
   saveStudioVocab,
   saveVocabHighlightEnabled,
 } from './lib/vocab';
+import {
+  bookWordToVocabEntry,
+  loadLocalVocabPrefs,
+  saveLocalVocabPrefs,
+  type BookWordEntry,
+  type DictionarySectionFoldPrefs,
+  type DictionarySectionKey,
+  type DictionaryWord,
+  type SqlitePackageMeta,
+  type VocabUserPrefs,
+  type WordbookCategory,
+  type WordbookSummary,
+} from './lib/vocabPrefs';
 
 const MAX_CLIENT_AUDIO_CACHE = 30;
 const MAX_CLIENT_TRANSLATE_CACHE = 120;
@@ -153,6 +173,7 @@ const DEFAULT_CONFIG: ExtensionConfig = {
   style: 'natural',
   triggerMode: 'icon',
   theme: 'adaptive',
+  popoverFontSize: 14,
   ttsEngine: 'edge-tts',
   edgeVoice: DEFAULT_EDGE_VOICE,
   geminiTtsModel: 'gemini-3.8-flash-lite-tts',
@@ -199,6 +220,7 @@ function loadSavedConfig(): ExtensionConfig {
           : DEFAULT_CONFIG.provider,
       targetLang: parsed.targetLang === 'en-US' || parsed.targetLang === 'zh-CN' ? parsed.targetLang : DEFAULT_CONFIG.targetLang,
       englishAccent: parsed.englishAccent === 'en-GB' ? 'en-GB' : 'en-US',
+      popoverFontSize: Math.min(20, Math.max(12, Math.round(Number(parsed.popoverFontSize) || 14))),
       ttsEngine: resolvedTtsEngine,
       edgeVoice: validEdgeVoice,
     };
@@ -229,10 +251,45 @@ export default function App() {
   const [downloadToast, setDownloadToast] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
   const downloadToastTimerRef = useRef<number | null>(null);
 
-  // Plan A Crystal Vocabulary Book state (persisted locally)
+  // Multi-Wordbook SQLite + Personal Vocabulary Book state
   const [vocabEntries, setVocabEntries] = useState<VocabEntry[]>(() => loadStudioVocab());
+  const vocabEntriesRef = useRef<VocabEntry[]>(vocabEntries);
   const [vocabHighlightEnabled, setVocabHighlightEnabled] = useState<boolean>(() => loadVocabHighlightEnabled());
+  const [currentHotLookupCount, setCurrentHotLookupCount] = useState<number>(0);
+  const vocabEnrichInFlightRef = useRef<Set<string>>(new Set());
   const selectionMetaRef = useRef<{ contextSentence?: string; sourceTitle?: string }>({});
+
+  // SQLite Multi-Wordbook & Persistent Fold-Habit State
+  const [wordbooks, setWordbooks] = useState<WordbookSummary[]>([]);
+  const [sqliteMeta, setSqliteMeta] = useState<SqlitePackageMeta | null>(null);
+  const [vocabPrefs, setVocabPrefs] = useState<VocabUserPrefs>(() => loadLocalVocabPrefs());
+  const vocabPrefsRef = useRef<VocabUserPrefs>(vocabPrefs);
+  const [activeBookEntries, setActiveBookEntries] = useState<BookWordEntry[]>([]);
+  const [activeBookChapters, setActiveBookChapters] = useState<string[]>([]);
+  const [activeBookPagination, setActiveBookPagination] = useState({
+    page: 1,
+    pageSize: 40,
+    totalFiltered: 0,
+    totalPages: 1,
+  });
+  const activeBookQueryRef = useRef<{
+    page: number;
+    filter: 'all' | 'due' | 'new' | 'hot' | 'mastered';
+    chapter: string;
+    search: string;
+    sortBy: VocabUserPrefs['sortBy'];
+  }>({
+    page: 1,
+    filter: 'all',
+    chapter: 'all',
+    search: '',
+    sortBy: vocabPrefs.sortBy,
+  });
+  const bookLoadSeqRef = useRef<number>(0);
+  const [loadingBook, setLoadingBook] = useState<boolean>(false);
+  const [vocabDemotedWord, setVocabDemotedWord] = useState<string | null>(null);
+  const [externalLookupRequest, setExternalLookupRequest] = useState<{ word: string; seq: number } | null>(null);
+  const prefsSyncTimerRef = useRef<number | null>(null);
 
   // Popover state
   const [popoverOpen, setPopoverOpen] = useState(false);
@@ -287,12 +344,314 @@ export default function App() {
   const [ttsEngineLabel, setTtsEngineLabel] = useState('微软语音 · Ava');
 
   useEffect(() => {
+    vocabEntriesRef.current = vocabEntries;
     saveStudioVocab(vocabEntries);
   }, [vocabEntries]);
 
   useEffect(() => {
     saveVocabHighlightEnabled(vocabHighlightEnabled);
   }, [vocabHighlightEnabled]);
+
+  useEffect(() => {
+    vocabPrefsRef.current = vocabPrefs;
+    saveLocalVocabPrefs(vocabPrefs);
+  }, [vocabPrefs]);
+
+  const schedulePersistVocabPrefs = useCallback((next: VocabUserPrefs) => {
+    if (prefsSyncTimerRef.current !== null) {
+      window.clearTimeout(prefsSyncTimerRef.current);
+    }
+    prefsSyncTimerRef.current = window.setTimeout(() => {
+      prefsSyncTimerRef.current = null;
+      void fetch('/api/vocab/prefs', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      }).catch(() => {});
+    }, 140);
+  }, []);
+
+  const handleUpdateVocabPrefs = useCallback(
+    (patch: Partial<VocabUserPrefs>) => {
+      setVocabPrefs((prev) => {
+        const next: VocabUserPrefs = {
+          ...prev,
+          ...patch,
+          sections: patch.sections ? { ...prev.sections, ...patch.sections } : prev.sections,
+        };
+        schedulePersistVocabPrefs(next);
+        return next;
+      });
+    },
+    [schedulePersistVocabPrefs],
+  );
+
+  const handleToggleSectionFold = useCallback(
+    (key: DictionarySectionKey) => {
+      setVocabPrefs((prev) => {
+        const next: VocabUserPrefs = {
+          ...prev,
+          sections: {
+            ...prev.sections,
+            [key]: !prev.sections[key],
+          },
+        };
+        schedulePersistVocabPrefs(next);
+        return next;
+      });
+    },
+    [schedulePersistVocabPrefs],
+  );
+
+  const handleSetAllSectionsFold = useCallback(
+    (sections: DictionarySectionFoldPrefs) => {
+      setVocabPrefs((prev) => {
+        const next: VocabUserPrefs = {
+          ...prev,
+          sections: { ...sections },
+        };
+        schedulePersistVocabPrefs(next);
+        return next;
+      });
+    },
+    [schedulePersistVocabPrefs],
+  );
+
+  const loadBookWords = useCallback(
+    async (
+      bookId: string,
+      queryOverride?: {
+        page: number;
+        filter: 'all' | 'due' | 'new' | 'hot' | 'mastered';
+        chapter: string;
+        search: string;
+        sortBy: VocabUserPrefs['sortBy'];
+      },
+    ) => {
+      if (!bookId) return;
+      const q = queryOverride || activeBookQueryRef.current;
+      const seq = ++bookLoadSeqRef.current;
+      setLoadingBook(true);
+      try {
+        const params = new URLSearchParams({
+          page: String(q.page || 1),
+          pageSize: '40',
+          filter: q.filter || 'all',
+          chapter: q.chapter || 'all',
+          search: q.search || '',
+          sortBy: q.sortBy || 'order',
+        });
+        const res = await fetch(`/api/vocab/books/${encodeURIComponent(bookId)}/words?${params.toString()}`);
+        if (!res.ok || seq !== bookLoadSeqRef.current) return;
+        const data = (await res.json()) as {
+          book: WordbookSummary | null;
+          entries: BookWordEntry[];
+          chapters: string[];
+          page?: number;
+          pageSize?: number;
+          totalFiltered?: number;
+          totalPages?: number;
+        };
+        if (seq !== bookLoadSeqRef.current) return;
+        setActiveBookEntries(data.entries || []);
+        setActiveBookChapters(data.chapters || []);
+        setActiveBookPagination({
+          page: Number(data.page || 1),
+          pageSize: Number(data.pageSize || 40),
+          totalFiltered: Number(data.totalFiltered ?? (data.entries || []).length),
+          totalPages: Number(data.totalPages || 1),
+        });
+        if (bookId === 'my-favorites' && q.filter === 'all' && !q.search && q.chapter === 'all' && q.page === 1) {
+          setVocabEntries((data.entries || []).map(bookWordToVocabEntry));
+        }
+      } catch {
+        // ignore transient network errors
+      } finally {
+        if (seq === bookLoadSeqRef.current) setLoadingBook(false);
+      }
+    },
+    [],
+  );
+
+  const handleBookQueryChange = useCallback(
+    (query: {
+      page: number;
+      filter: 'all' | 'due' | 'new' | 'hot' | 'mastered';
+      chapter: string;
+      search: string;
+      sortBy: VocabUserPrefs['sortBy'];
+    }) => {
+      activeBookQueryRef.current = query;
+      void loadBookWords(vocabPrefsRef.current.activeBookId || 'my-favorites', query);
+    },
+    [loadBookWords],
+  );
+
+  // Hydrate SQLite overview, persistent fold preferences, and perform one-time legacy migration
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch('/api/vocab/overview');
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          books: WordbookSummary[];
+          prefs: VocabUserPrefs;
+          sqlite: SqlitePackageMeta;
+        };
+        if (cancelled) return;
+        setWordbooks(data.books || []);
+        setSqliteMeta(data.sqlite || null);
+
+        // Reconcile preferences: use SQLite persisted prefs unless localStorage already customized them
+        const hasLocalPrefs = Boolean(window.localStorage.getItem('lumina_vocab_prefs_v2'));
+        const resolvedPrefs = hasLocalPrefs
+          ? vocabPrefsRef.current
+          : {
+              ...data.prefs,
+              sections: { ...data.prefs.sections },
+            };
+        if (!hasLocalPrefs) {
+          setVocabPrefs(resolvedPrefs);
+        } else {
+          // Ensure SQLite has latest local prefs
+          void fetch('/api/vocab/prefs', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(resolvedPrefs),
+          }).catch(() => {});
+        }
+
+        // One-time seamless migration of pre-existing localStorage studio vocab into SQLite my-favorites
+        const migratedKey = 'lumina_sqlite_migrated_v1';
+        if (window.localStorage.getItem(migratedKey) !== '1') {
+          const legacy = loadStudioVocab();
+          if (legacy.length > 0) {
+            try {
+              const migRes = await fetch('/api/vocab/books/my-favorites/import', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  format: 'json',
+                  content: JSON.stringify({ entries: legacy }),
+                }),
+              });
+              if (migRes.ok) {
+                const migJson = (await migRes.json()) as {
+                  books?: WordbookSummary[];
+                  sqlite?: SqlitePackageMeta;
+                };
+                if (!cancelled && migJson.books) setWordbooks(migJson.books);
+                if (!cancelled && migJson.sqlite) setSqliteMeta(migJson.sqlite);
+              }
+            } catch {
+              // ignore migration error; will retry next load
+            }
+          }
+          try {
+            window.localStorage.setItem(migratedKey, '1');
+          } catch {
+            // ignore
+          }
+        }
+
+        // Sync my-favorites into vocabEntries for SelectionStage highlights & Popover saved status
+        if (!cancelled) {
+          const favRes = await fetch('/api/vocab/books/my-favorites/words?page=1&pageSize=500');
+          if (favRes.ok && !cancelled) {
+            const favData = (await favRes.json()) as { entries: BookWordEntry[] };
+            setVocabEntries((favData.entries || []).map(bookWordToVocabEntry));
+          }
+        }
+      } catch {
+        // ignore if server is restarting
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Load entries whenever activeBookId changes (resets pagination cleanly)
+  useEffect(() => {
+    const resetQuery = {
+      page: 1,
+      filter: 'all' as const,
+      chapter: 'all',
+      search: '',
+      sortBy: vocabPrefsRef.current.sortBy,
+    };
+    activeBookQueryRef.current = resetQuery;
+    void loadBookWords(vocabPrefs.activeBookId || 'my-favorites', resetQuery);
+  }, [loadBookWords, vocabPrefs.activeBookId]);
+
+  // Live backfill: when translation or wordInsights finish loading (or user expands etymology / switches provider),
+  // automatically fill any missing fields on an already-saved vocabulary entry.
+  useEffect(() => {
+    const resolved = resolveEnglishVocabPair(
+      sourceText,
+      translatedText,
+      selectionMetaRef.current.contextSentence,
+    );
+    if (!resolved) return;
+    const key = normalizeVocabKey(resolved.word);
+    if (!key) return;
+    const insightsMatch =
+      wordInsights && normalizeVocabKey(wordInsights.word) === key ? wordInsights : null;
+    const nextTrans = resolved.translation || insightsMatch?.quickTranslation?.trim() || '';
+    const formattedEtym = formatEtymologyForVocab(insightsMatch?.etymology);
+    const nextEtymSummary = formattedEtym.summary || '';
+    const nextEtymMnemonic = formattedEtym.mnemonic || insightsMatch?.etymology?.mnemonic?.trim() || '';
+    const nextExample =
+      resolved.contextSentence || insightsMatch?.exampleSentence?.trim() || '';
+    const nextExampleZh =
+      (!resolved.contextSentence && insightsMatch?.exampleSentenceZh?.trim()) || '';
+    const nextUs = insightsMatch?.phoneticUs?.trim() || '';
+    const nextUk = insightsMatch?.phoneticUk?.trim() || '';
+    if (!nextTrans && !nextEtymSummary && !nextEtymMnemonic && !nextExample && !nextExampleZh && !nextUs && !nextUk) {
+      return;
+    }
+    setVocabEntries((prev) => {
+      const idx = prev.findIndex((e) => e.id === key);
+      if (idx === -1) return prev;
+      const cur = prev[idx];
+      let changed = false;
+      const updated: VocabEntry = { ...cur };
+      if (nextTrans && (!cur.translation || cur.translation.toLowerCase() === cur.word.toLowerCase())) {
+        updated.translation = nextTrans;
+        changed = true;
+      }
+      if (nextUs && !cur.phoneticUs) {
+        updated.phoneticUs = nextUs;
+        changed = true;
+      }
+      if (nextUk && !cur.phoneticUk) {
+        updated.phoneticUk = nextUk;
+        changed = true;
+      }
+      if (nextEtymSummary && !cur.etymologySummary) {
+        updated.etymologySummary = nextEtymSummary;
+        changed = true;
+      }
+      if (nextEtymMnemonic && !cur.etymologyMnemonic) {
+        updated.etymologyMnemonic = nextEtymMnemonic;
+        changed = true;
+      }
+      if (nextExample && (!cur.contextSentence || hasCjk(cur.contextSentence))) {
+        updated.contextSentence = nextExample;
+        changed = true;
+      }
+      if (nextExampleZh && !cur.contextSentenceZh) {
+        updated.contextSentenceZh = nextExampleZh;
+        changed = true;
+      }
+      if (!changed) return prev;
+      updated.updatedAt = Date.now();
+      const copy = [...prev];
+      copy[idx] = updated;
+      return copy;
+    });
+  }, [sourceText, translatedText, wordInsights]);
 
   useEffect(() => {
     wordTrailRef.current = wordTrail;
@@ -509,6 +868,7 @@ export default function App() {
       insightsAbortRef.current?.abort();
       ttsAbortRef.current?.abort();
       if (downloadToastTimerRef.current !== null) window.clearTimeout(downloadToastTimerRef.current);
+      if (prefsSyncTimerRef.current !== null) window.clearTimeout(prefsSyncTimerRef.current);
       stopAudio();
     };
   }, [stopAudio]);
@@ -762,15 +1122,86 @@ export default function App() {
     ],
   );
 
+  const showDownloadToast = useCallback((kind: 'ok' | 'error', message: string) => {
+    setDownloadToast({ kind, message });
+    if (downloadToastTimerRef.current !== null) window.clearTimeout(downloadToastTimerRef.current);
+    downloadToastTimerRef.current = window.setTimeout(() => {
+      downloadToastTimerRef.current = null;
+      setDownloadToast(null);
+    }, 4500);
+  }, []);
+
+  const recordReadingLookupHit = useCallback(
+    (rawWord: string) => {
+      const clean = rawWord.trim();
+      if (!clean || !isVocabEligible(clean)) return;
+      void fetch('/api/vocab/lookup-hit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ word: clean }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then(
+          (
+            data: {
+              canonicalWord?: string;
+              demotedFromMastered?: boolean;
+              inBooks?: Array<{ id: string; name: string; status: VocabStatus; lookupCount: number }>;
+              books?: WordbookSummary[];
+            } | null,
+          ) => {
+            if (!data) return;
+            if (data.books) setWordbooks(data.books);
+            if (data.canonicalWord) {
+              const canonLower = data.canonicalWord.toLowerCase();
+              clientInsightsCache.current.delete(canonLower);
+              clientInsightsCache.current.delete(clean.toLowerCase());
+              if (data.demotedFromMastered) {
+                setVocabDemotedWord(canonLower);
+                showDownloadToast(
+                  'ok',
+                  `「${data.canonicalWord}」阅读时再次查询，已自动退回「待复习」队列`,
+                );
+              }
+              if (data.inBooks && data.inBooks.length > 0) {
+                setWordInsights((prev) =>
+                  prev && prev.dictInfo && prev.dictInfo.canonicalWord.toLowerCase() === canonLower
+                    ? {
+                        ...prev,
+                        dictInfo: {
+                          ...prev.dictInfo,
+                          inBooks: data.inBooks!,
+                          demotedFromMastered: data.demotedFromMastered || prev.dictInfo.demotedFromMastered,
+                        },
+                      }
+                    : prev,
+                );
+                const activeId = vocabPrefsRef.current.activeBookId || 'my-favorites';
+                if (data.inBooks.some((b) => b.id === activeId)) {
+                  void loadBookWords(activeId);
+                }
+              }
+            }
+          },
+        )
+        .catch(() => {});
+    },
+    [loadBookWords, showDownloadToast],
+  );
+
   const handleTriggerTranslate = useCallback(
     (text: string, anchor: PopoverAnchor, meta?: { contextSentence?: string; sourceTitle?: string }) => {
       selectionMetaRef.current = meta || {};
       wordTrailRef.current = [];
       setWordTrail([]);
+      setVocabDemotedWord(null);
       setPopoverAnchor(anchor);
       setPopoverOpen(true);
       const key = normalizeVocabKey(text);
       if (key && isVocabEligible(text)) {
+        const recentCount = recordStudioLookupHistory(text);
+        setCurrentHotLookupCount(recentCount);
+        recordReadingLookupHit(text);
         setVocabEntries((prev) => {
           const idx = prev.findIndex((e) => e.id === key);
           if (idx === -1) return prev;
@@ -778,14 +1209,22 @@ export default function App() {
           next[idx] = {
             ...next[idx],
             lookupCount: (next[idx].lookupCount || 1) + 1,
+            contextSentence:
+              next[idx].contextSentence && !hasCjk(next[idx].contextSentence)
+                ? next[idx].contextSentence
+                : meta?.contextSentence && !hasCjk(meta.contextSentence)
+                  ? meta.contextSentence
+                  : undefined,
             updatedAt: Date.now(),
           };
           return next;
         });
+      } else {
+        setCurrentHotLookupCount(0);
       }
       runTranslation(text);
     },
-    [runTranslation],
+    [recordReadingLookupHit, runTranslation],
   );
 
   const handleReopenHistoryItem = useCallback(
@@ -795,6 +1234,9 @@ export default function App() {
       setWordTrail([]);
       setPopoverAnchor(anchor);
       setPopoverOpen(true);
+      setCurrentHotLookupCount(
+        isVocabEligible(item.sourceText) ? getStudioRecentLookupCount(item.sourceText) : 0,
+      );
       runTranslation(item.sourceText, item.provider, item.targetLang);
     },
     [runTranslation],
@@ -822,7 +1264,8 @@ export default function App() {
         stopAudio();
         return;
       }
-      if (opts.historyKey && speakingHistoryKeyRef.current === opts.historyKey) {
+      const isStudyReplayKey = Boolean(opts.historyKey?.startsWith('study-'));
+      if (opts.historyKey && !isStudyReplayKey && speakingHistoryKeyRef.current === opts.historyKey) {
         stopAudio();
         return;
       }
@@ -841,6 +1284,10 @@ export default function App() {
         opts.auditionLang === 'en-us' ||
         opts.auditionLang === 'en-gb' ||
         Boolean(opts.historyKey?.startsWith('explain-accent-')) ||
+        Boolean(opts.historyKey?.startsWith('vocab-word-')) ||
+        Boolean(opts.historyKey?.startsWith('vocab-uk-')) ||
+        Boolean(opts.historyKey?.startsWith('study-us-')) ||
+        Boolean(opts.historyKey?.startsWith('study-uk-')) ||
         lang === 'en-GB';
       const resolvedAccent: 'en-US' | 'en-GB' =
         isExplicitAccent && (lang === 'en-GB' || lang === 'en-US')
@@ -1072,15 +1519,6 @@ export default function App() {
     ],
   );
 
-  const showDownloadToast = useCallback((kind: 'ok' | 'error', message: string) => {
-    setDownloadToast({ kind, message });
-    if (downloadToastTimerRef.current !== null) window.clearTimeout(downloadToastTimerRef.current);
-    downloadToastTimerRef.current = window.setTimeout(() => {
-      downloadToastTimerRef.current = null;
-      setDownloadToast(null);
-    }, 4500);
-  }, []);
-
   const handleDownloadExtension = useCallback(async () => {
     setDownloading(true);
     const payload = JSON.stringify({
@@ -1099,6 +1537,7 @@ export default function App() {
       style: config.style,
       triggerMode: config.triggerMode,
       theme: isDark ? 'dark' : config.theme,
+      popoverFontSize: config.popoverFontSize,
       ttsEngine: config.ttsEngine,
       edgeVoice: config.edgeVoice,
       geminiTtsModel: config.geminiTtsModel,
@@ -1111,8 +1550,10 @@ export default function App() {
 
     try {
       let verifiedBytes: Uint8Array<ArrayBuffer> | null = null;
-      let extVersion = '1.6.1';
+      let extVersion = '1.7.7';
       let verifiedCrc32 = '';
+      let bundledBooks = 0;
+      let bundledWords = 0;
 
       // Primary path: direct binary download with client-side PK magic + EOCD + CRC-32 validation
       try {
@@ -1123,6 +1564,8 @@ export default function App() {
         });
         if (res.ok) {
           extVersion = res.headers.get('X-Lumina-Version') || extVersion;
+          bundledBooks = Number(res.headers.get('X-Lumina-Vocab-Books')) || 0;
+          bundledWords = Number(res.headers.get('X-Lumina-Vocab-Words')) || 0;
           const expectedSize = Number(res.headers.get('X-Lumina-Zip-Size')) || null;
           const expectedCrc = res.headers.get('X-Lumina-Zip-Crc32');
           const bytes = new Uint8Array(await res.arrayBuffer());
@@ -1152,12 +1595,15 @@ export default function App() {
           byteLength?: number;
           crc32?: string;
           base64?: string;
+          vocabStats?: { bookCount?: number; dictWordCount?: number };
         };
         if (!json.base64) {
           showDownloadToast('error', '未收到有效的扩展包数据，请重试。');
           return;
         }
         extVersion = json.version || extVersion;
+        bundledBooks = json.vocabStats?.bookCount || bundledBooks;
+        bundledWords = json.vocabStats?.dictWordCount || bundledWords;
         const decoded = decodeBase64ToBytes(json.base64);
         const check = verifyZipBytes(decoded, json.byteLength || null, json.crc32 || null);
         if (!check.ok) {
@@ -1181,8 +1627,15 @@ export default function App() {
         URL.revokeObjectURL(url);
       }, 30_000);
 
-      const kb = (verifiedBytes.byteLength / 1024).toFixed(0);
-      showDownloadToast('ok', `已通过 CRC-32 校验（${verifiedCrc32.toUpperCase()} · ${kb} KB），解压即可加载`);
+      const sizeLabel =
+        verifiedBytes.byteLength >= 1024 * 1024
+          ? `${(verifiedBytes.byteLength / (1024 * 1024)).toFixed(2)} MB`
+          : `${(verifiedBytes.byteLength / 1024).toFixed(0)} KB`;
+      const vocabPart =
+        bundledBooks > 0 && bundledWords > 0
+          ? `含 ${bundledBooks} 本离线词书 · ${bundledWords.toLocaleString()} 词 ECDICT 词典 · `
+          : '';
+      showDownloadToast('ok', `已通过校验（${vocabPart}${sizeLabel} · ${verifiedCrc32.toUpperCase()}），解压即可加载`);
     } catch {
       showDownloadToast('error', '下载过程中网络中断，请点击重试。');
     } finally {
@@ -1219,88 +1672,650 @@ export default function App() {
     [playTtsAudio],
   );
 
-  const currentVocabEntry = useMemo(() => {
-    const key = normalizeVocabKey(sourceText);
-    if (!key) return null;
-    return vocabEntries.find((e) => e.id === key) || null;
-  }, [sourceText, vocabEntries]);
-
-  const handleToggleCurrentVocab = useCallback(() => {
-    const cleanWord = sourceText.trim().replace(/\s+/g, ' ');
-    if (!cleanWord || !isVocabEligible(cleanWord)) return;
-    const key = normalizeVocabKey(cleanWord);
-    setVocabEntries((prev) => {
-      const existing = prev.find((e) => e.id === key);
-      if (existing) {
-        return prev.filter((e) => e.id !== key);
+  const enrichSingleStudioVocab = useCallback(
+    async (entry: VocabEntry) => {
+      if (!entry?.id || !isVocabEntryIncomplete(entry)) return false;
+      if (vocabEnrichInFlightRef.current.has(entry.id)) return false;
+      vocabEnrichInFlightRef.current.add(entry.id);
+      try {
+        const res = await fetch('/api/vocab-enrich', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            word: entry.word,
+            existingTranslation:
+              entry.translation && entry.translation.toLowerCase() !== entry.word.toLowerCase()
+                ? entry.translation
+                : '',
+            existingContext: entry.contextSentence || '',
+            existingContextZh: entry.contextSentenceZh || '',
+            targetLang: config.targetLang || 'zh-CN',
+            provider: config.provider,
+            model: getModelForProvider(config.provider),
+            endpoint: getEndpointForProvider(config.provider),
+          }),
+        });
+        if (!res.ok) return false;
+        const data = (await res.json()) as {
+          word?: string;
+          translation?: string;
+          phoneticUs?: string;
+          phoneticUk?: string;
+          etymologySummary?: string;
+          etymologyMnemonic?: string;
+          contextSentence?: string;
+          contextSentenceZh?: string;
+        };
+        let patched = false;
+        setVocabEntries((prev) =>
+          prev.map((item) => {
+            if (item.id !== entry.id) return item;
+            const next: VocabEntry = { ...item };
+            if (
+              data.translation &&
+              (!item.translation || item.translation.toLowerCase() === item.word.toLowerCase())
+            ) {
+              next.translation = data.translation;
+              patched = true;
+            }
+            if (data.phoneticUs && !item.phoneticUs) {
+              next.phoneticUs = data.phoneticUs;
+              patched = true;
+            }
+            if (data.phoneticUk && !item.phoneticUk) {
+              next.phoneticUk = data.phoneticUk;
+              patched = true;
+            }
+            if (data.etymologySummary && !item.etymologySummary) {
+              next.etymologySummary = data.etymologySummary;
+              patched = true;
+            }
+            if (data.etymologyMnemonic && !item.etymologyMnemonic) {
+              next.etymologyMnemonic = data.etymologyMnemonic;
+              patched = true;
+            }
+            if (data.contextSentence && (!item.contextSentence || hasCjk(item.contextSentence))) {
+              next.contextSentence = data.contextSentence;
+              patched = true;
+            }
+            if (data.contextSentenceZh && !item.contextSentenceZh) {
+              next.contextSentenceZh = data.contextSentenceZh;
+              patched = true;
+            }
+            if (!patched) return item;
+            next.updatedAt = Date.now();
+            return next;
+          }),
+        );
+        return patched;
+      } catch {
+        return false;
+      } finally {
+        vocabEnrichInFlightRef.current.delete(entry.id);
       }
+    },
+    [config.provider, config.targetLang, getEndpointForProvider, getModelForProvider],
+  );
+
+  // Silent one-time repair for any pre-existing incomplete entries in localStorage
+  const autoEnrichRanRef = useRef(false);
+  useEffect(() => {
+    if (autoEnrichRanRef.current) return;
+    autoEnrichRanRef.current = true;
+    const incomplete = vocabEntriesRef.current.filter((e) => isVocabEntryIncomplete(e)).slice(0, 10);
+    if (incomplete.length === 0) return;
+    void (async () => {
+      for (const item of incomplete) {
+        await enrichSingleStudioVocab(item);
+      }
+    })();
+  }, [enrichSingleStudioVocab]);
+
+  const currentVocabEntry = useMemo(() => {
+    const resolved = resolveEnglishVocabPair(sourceText, translatedText);
+    const rawKey = resolved ? normalizeVocabKey(resolved.word) : '';
+    const canonKey = wordInsights?.dictInfo?.canonicalWord
+      ? normalizeVocabKey(wordInsights.dictInfo.canonicalWord)
+      : '';
+    if (!rawKey && !canonKey) return null;
+    return vocabEntries.find((e) => e.id === canonKey || e.id === rawKey) || null;
+  }, [sourceText, translatedText, vocabEntries, wordInsights?.dictInfo?.canonicalWord]);
+
+  const vocabSavedIds = useMemo(() => new Set(vocabEntries.map((e) => e.id)), [vocabEntries]);
+
+  const handleToggleCurrentVocabInBook = useCallback(
+    (targetBookId: string) => {
+      const resolved = resolveEnglishVocabPair(
+        sourceText,
+        translatedText,
+        selectionMetaRef.current.contextSentence,
+      );
+      if (!resolved) return;
+      const rawKey = normalizeVocabKey(resolved.word);
+      const insightsMatch =
+        wordInsights &&
+        (normalizeVocabKey(wordInsights.word) === rawKey ||
+          normalizeVocabKey(wordInsights.dictInfo?.inflectedFrom || '') === rawKey ||
+          normalizeVocabKey(wordInsights.dictInfo?.canonicalWord || '') === rawKey)
+          ? wordInsights
+          : null;
+      const canonicalWord = insightsMatch?.dictInfo?.canonicalWord || resolved.word;
+      const key = normalizeVocabKey(canonicalWord);
+      const bookId = targetBookId || 'my-favorites';
+
+      const currentMemberIds = insightsMatch?.dictInfo?.inBooks?.map((b) => b.id) || [];
+      const isCurrentlyInTarget =
+        currentMemberIds.includes(bookId) ||
+        (bookId === 'my-favorites' && vocabEntriesRef.current.some((e) => e.id === key || e.id === rawKey));
+
+      // Evict stale client insights cache so live book membership stays accurate
+      clientInsightsCache.current.delete(key);
+      clientInsightsCache.current.delete(rawKey);
+
+      if (isCurrentlyInTarget) {
+        if (bookId === 'my-favorites') {
+          setVocabEntries((prev) => prev.filter((e) => e.id !== key && e.id !== rawKey));
+        }
+        setWordInsights((prev) =>
+          prev && prev.dictInfo && normalizeVocabKey(prev.dictInfo.canonicalWord) === key
+            ? {
+                ...prev,
+                dictInfo: {
+                  ...prev.dictInfo,
+                  inBooks: prev.dictInfo.inBooks.filter((b) => b.id !== bookId),
+                },
+              }
+            : prev,
+        );
+        void fetch(`/api/vocab/books/${encodeURIComponent(bookId)}/words/${encodeURIComponent(canonicalWord)}`, {
+          method: 'DELETE',
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data?.books) setWordbooks(data.books);
+            if (data?.sqlite) setSqliteMeta(data.sqlite);
+            if (vocabPrefsRef.current.activeBookId === bookId) {
+              setActiveBookEntries((prev) => prev.filter((e) => e.word.toLowerCase() !== key));
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+
       const now = Date.now();
+      const srcTitle = selectionMetaRef.current.sourceTitle || 'Lumina 划词工作台';
+      const formattedEtym = formatEtymologyForVocab(insightsMatch?.etymology);
+      const ctxEn = resolved.contextSentence || insightsMatch?.exampleSentence || undefined;
+      const ctxZh =
+        !resolved.contextSentence && insightsMatch?.exampleSentenceZh
+          ? insightsMatch.exampleSentenceZh
+          : undefined;
       const entry: VocabEntry = {
         id: key,
-        word: cleanWord,
-        translation: translatedText.trim() || cleanWord,
-        phoneticUs: wordInsights?.phoneticUs || undefined,
-        phoneticUk: wordInsights?.phoneticUk || undefined,
-        contextSentence: selectionMetaRef.current.contextSentence || undefined,
-        sourceTitle: selectionMetaRef.current.sourceTitle || 'Lumina 划词工作台',
-        etymologySummary: wordInsights?.etymology?.summary || undefined,
+        word: canonicalWord,
+        translation: resolved.translation || insightsMatch?.quickTranslation?.trim() || '',
+        phoneticUs: insightsMatch?.phoneticUs || undefined,
+        phoneticUk: insightsMatch?.phoneticUk || undefined,
+        contextSentence: ctxEn,
+        contextSentenceZh: ctxZh,
+        sourceTitle: srcTitle,
+        sourceDomain: deriveSourceDomain(undefined, srcTitle),
+        etymologySummary: formattedEtym.summary || undefined,
+        etymologyMnemonic: formattedEtym.mnemonic || insightsMatch?.etymology?.mnemonic?.trim() || undefined,
         status: 'new',
-        lookupCount: 1,
+        lookupCount: Math.max(1, getStudioRecentLookupCount(canonicalWord)),
         reviewCount: 0,
         nextReviewAt: now,
         createdAt: now,
         updatedAt: now,
       };
-      return [entry, ...prev];
-    });
-  }, [sourceText, translatedText, wordInsights]);
-
-  const handleGradeVocab = useCallback((id: string, grade: VocabSrsGrade) => {
-    setVocabEntries((prev) => prev.map((e) => (e.id === id ? applyVocabSrsGrade(e, grade) : e)));
-  }, []);
-
-  const handleSetVocabStatus = useCallback((id: string, status: VocabStatus) => {
-    const now = Date.now();
-    setVocabEntries((prev) =>
-      prev.map((e) =>
-        e.id === id
+      if (bookId === 'my-favorites') {
+        setVocabEntries((prev) => [entry, ...prev.filter((e) => e.id !== key)]);
+      }
+      const bookMeta = wordbooks.find((b) => b.id === bookId);
+      setWordInsights((prev) =>
+        prev && prev.dictInfo && normalizeVocabKey(prev.dictInfo.canonicalWord) === key
           ? {
-              ...e,
-              status,
-              nextReviewAt: status === 'mastered' ? now + 30 * 24 * 60 * 60 * 1000 : now,
-              updatedAt: now,
+              ...prev,
+              dictInfo: {
+                ...prev.dictInfo,
+                inBooks: prev.dictInfo.inBooks.some((b) => b.id === bookId)
+                  ? prev.dictInfo.inBooks
+                  : [
+                      ...prev.dictInfo.inBooks,
+                      {
+                        id: bookId,
+                        name: bookMeta?.name || '我的生词本',
+                        status: 'new',
+                        lookupCount: entry.lookupCount,
+                      },
+                    ],
+              },
             }
-          : e,
-      ),
+          : prev,
+      );
+      void fetch(`/api/vocab/books/${encodeURIComponent(bookId)}/words`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          word: entry.word,
+          translation: entry.translation,
+          phoneticUs: entry.phoneticUs,
+          phoneticUk: entry.phoneticUk,
+          etymologySummary: entry.etymologySummary,
+          etymologyMnemonic: entry.etymologyMnemonic,
+          sourceTitle: entry.sourceTitle,
+          sourceDomain: entry.sourceDomain,
+          customContextEn: entry.contextSentence,
+          customContextZh: entry.contextSentenceZh,
+          lookupCount: entry.lookupCount,
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.books) setWordbooks(data.books);
+          if (data?.sqlite) setSqliteMeta(data.sqlite);
+          if (data?.entry && vocabPrefsRef.current.activeBookId === bookId) {
+            setActiveBookEntries((prev) => [
+              data.entry as BookWordEntry,
+              ...prev.filter((e) => e.word.toLowerCase() !== key),
+            ]);
+          }
+          if (bookId !== 'my-favorites' && bookMeta?.name) {
+            showDownloadToast('ok', `已将「${canonicalWord}」收入「${bookMeta.name}」`);
+          }
+        })
+        .catch(() => {});
+      if (isVocabEntryIncomplete(entry)) {
+        void enrichSingleStudioVocab(entry);
+      }
+    },
+    [enrichSingleStudioVocab, showDownloadToast, sourceText, translatedText, wordInsights, wordbooks],
+  );
+
+  const handleToggleCurrentVocab = useCallback(() => {
+    handleToggleCurrentVocabInBook('my-favorites');
+  }, [handleToggleCurrentVocabInBook]);
+
+  const handleToggleVocabFromReader = useCallback(
+    (payload: ReaderVocabSavePayload, targetBookId = 'my-favorites', isCurrentlyInBook?: boolean) => {
+      const resolved = resolveEnglishVocabPair(payload.word, payload.translation, payload.contextSentence);
+      if (!resolved) return;
+      const cleanWord = resolved.word;
+      const key = normalizeVocabKey(cleanWord);
+      const bookId = targetBookId || 'my-favorites';
+      const bookMeta = wordbooks.find((b) => b.id === bookId);
+      const shouldRemove =
+        typeof isCurrentlyInBook === 'boolean'
+          ? isCurrentlyInBook
+          : bookId === 'my-favorites' && vocabEntriesRef.current.some((e) => e.id === key);
+
+      clientInsightsCache.current.delete(key);
+
+      if (shouldRemove) {
+        if (bookId === 'my-favorites') {
+          setVocabEntries((prev) => prev.filter((e) => e.id !== key));
+        }
+        void fetch(`/api/vocab/books/${encodeURIComponent(bookId)}/words/${encodeURIComponent(cleanWord)}`, {
+          method: 'DELETE',
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data?.books) setWordbooks(data.books);
+            if (data?.sqlite) setSqliteMeta(data.sqlite);
+            if (vocabPrefsRef.current.activeBookId === bookId) {
+              setActiveBookEntries((prev) => prev.filter((e) => e.word.toLowerCase() !== key));
+            }
+            if (bookMeta?.name) {
+              showDownloadToast('ok', `已从「${bookMeta.name}」移除「${cleanWord}」`);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+
+      const now = Date.now();
+      const srcTitle = payload.sourceTitle?.trim() || 'Lumina 双语文档阅读器';
+      const entry: VocabEntry = {
+        id: key,
+        word: cleanWord,
+        translation: resolved.translation || '',
+        phoneticUs: payload.phoneticUs || undefined,
+        phoneticUk: payload.phoneticUk || undefined,
+        contextSentence: resolved.contextSentence || undefined,
+        contextSentenceZh: payload.contextSentenceZh?.trim() || undefined,
+        sourceTitle: srcTitle,
+        sourceDomain: deriveSourceDomain(undefined, srcTitle),
+        etymologySummary: payload.etymologySummary?.trim() || undefined,
+        etymologyMnemonic: payload.etymologyMnemonic?.trim() || undefined,
+        tags: ['文档阅读'],
+        status: 'new',
+        lookupCount: Math.max(1, getStudioRecentLookupCount(cleanWord)),
+        reviewCount: 0,
+        nextReviewAt: now,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (bookId === 'my-favorites') {
+        setVocabEntries((prev) => [entry, ...prev.filter((e) => e.id !== key)]);
+      }
+      void fetch(`/api/vocab/books/${encodeURIComponent(bookId)}/words`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          word: entry.word,
+          translation: entry.translation,
+          phoneticUs: entry.phoneticUs,
+          phoneticUk: entry.phoneticUk,
+          etymologySummary: entry.etymologySummary,
+          etymologyMnemonic: entry.etymologyMnemonic,
+          tags: entry.tags,
+          sourceTitle: entry.sourceTitle,
+          sourceDomain: entry.sourceDomain,
+          customContextEn: entry.contextSentence,
+          customContextZh: entry.contextSentenceZh,
+          lookupCount: entry.lookupCount,
+        }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data?.books) setWordbooks(data.books);
+          if (data?.sqlite) setSqliteMeta(data.sqlite);
+          if (data?.entry && vocabPrefsRef.current.activeBookId === bookId) {
+            setActiveBookEntries((prev) => [
+              data.entry as BookWordEntry,
+              ...prev.filter((e) => e.word.toLowerCase() !== key),
+            ]);
+          }
+          if (bookMeta?.name) {
+            showDownloadToast('ok', `已将「${cleanWord}」收入「${bookMeta.name}」`);
+          }
+        })
+        .catch(() => {});
+      if (isVocabEntryIncomplete(entry)) {
+        void enrichSingleStudioVocab(entry);
+      }
+    },
+    [enrichSingleStudioVocab, showDownloadToast, wordbooks],
+  );
+
+  const handleInspectWordInDict = useCallback((word: string) => {
+    const clean = word.trim();
+    if (!clean) return;
+    setPopoverOpen(false);
+    setExternalLookupRequest({ word: clean, seq: Date.now() });
+    document.getElementById('vocab')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
+
+  // Multi-Wordbook SQLite CRUD & Study Actions
+  const handleSelectWordbook = useCallback(
+    (bookId: string) => {
+      handleUpdateVocabPrefs({ activeBookId: bookId });
+    },
+    [handleUpdateVocabPrefs],
+  );
+
+  const handleCreateWordbook = useCallback(
+    async (input: { name: string; category: WordbookCategory; description: string }) => {
+      const res = await fetch('/api/vocab/books', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '创建单词本失败');
+      if (data.books) setWordbooks(data.books);
+      if (data.sqlite) setSqliteMeta(data.sqlite);
+      if (data.book?.id) {
+        handleUpdateVocabPrefs({ activeBookId: data.book.id, activeCategory: 'all' });
+      }
+    },
+    [handleUpdateVocabPrefs],
+  );
+
+  const handleUpdateWordbook = useCallback(
+    async (bookId: string, patch: { name: string; category: WordbookCategory; description: string }) => {
+      const res = await fetch(`/api/vocab/books/${encodeURIComponent(bookId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '更新单词本失败');
+      if (data.books) setWordbooks(data.books);
+    },
+    [],
+  );
+
+  const handleDeleteWordbook = useCallback(
+    async (bookId: string) => {
+      const res = await fetch(`/api/vocab/books/${encodeURIComponent(bookId)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '删除单词本失败');
+      clientInsightsCache.current.clear();
+      if (data.books) setWordbooks(data.books);
+      if (data.sqlite) setSqliteMeta(data.sqlite);
+      if (vocabPrefsRef.current.activeBookId === bookId) {
+        handleUpdateVocabPrefs({ activeBookId: 'my-favorites' });
+      }
+    },
+    [handleUpdateVocabPrefs],
+  );
+
+  const handleResetBookProgress = useCallback(
+    async (bookId: string) => {
+      const res = await fetch(`/api/vocab/books/${encodeURIComponent(bookId)}/reset`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '重置进度失败');
+      clientInsightsCache.current.clear();
+      if (data.books) setWordbooks(data.books);
+      if (vocabPrefsRef.current.activeBookId === bookId) {
+        await loadBookWords(bookId);
+      }
+    },
+    [loadBookWords],
+  );
+
+  const patchBookWord = useCallback(
+    async (
+      bookId: string,
+      word: string,
+      payload: { grade?: VocabSrsGrade; status?: VocabStatus; tags?: string[]; userNote?: string },
+    ) => {
+      const res = await fetch(
+        `/api/vocab/books/${encodeURIComponent(bookId)}/words/${encodeURIComponent(word)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      if (!res.ok) return;
+      clientInsightsCache.current.delete(word.toLowerCase());
+      const data = (await res.json()) as { entry?: BookWordEntry; books?: WordbookSummary[] };
+      if (data.books) setWordbooks(data.books);
+      if (data.entry) {
+        const updated = data.entry;
+        if (vocabPrefsRef.current.activeBookId === bookId) {
+          setActiveBookEntries((prev) =>
+            prev.map((e) => (e.word.toLowerCase() === updated.word.toLowerCase() ? updated : e)),
+          );
+        }
+        if (bookId === 'my-favorites') {
+          const mapped = bookWordToVocabEntry(updated);
+          setVocabEntries((prev) => prev.map((e) => (e.id === mapped.id ? mapped : e)));
+        }
+      }
+    },
+    [],
+  );
+
+  const handleGradeBookWord = useCallback(
+    async (word: string, grade: VocabSrsGrade, bookIdOverride?: string) => {
+      await patchBookWord(bookIdOverride || vocabPrefsRef.current.activeBookId || 'my-favorites', word, { grade });
+    },
+    [patchBookWord],
+  );
+
+  const handleSetBookWordStatus = useCallback(
+    async (word: string, status: VocabStatus) => {
+      await patchBookWord(vocabPrefsRef.current.activeBookId || 'my-favorites', word, { status });
+    },
+    [patchBookWord],
+  );
+
+  const handleMarkFavMastered = useCallback(
+    (id: string) => {
+      const target = vocabEntriesRef.current.find((e) => e.id === id);
+      const word = target?.word || id;
+      void patchBookWord('my-favorites', word, { status: 'mastered' });
+    },
+    [patchBookWord],
+  );
+
+  const handleUpdateBookWordTags = useCallback(
+    async (word: string, tags: string[]) => {
+      const clean = sanitizeVocabTags(tags);
+      await patchBookWord(vocabPrefsRef.current.activeBookId || 'my-favorites', word, { tags: clean });
+    },
+    [patchBookWord],
+  );
+
+  const handleUpdateBookWordNote = useCallback(
+    async (word: string, userNote: string) => {
+      await patchBookWord(vocabPrefsRef.current.activeBookId || 'my-favorites', word, { userNote });
+    },
+    [patchBookWord],
+  );
+
+  const handleDeleteBookWord = useCallback(async (word: string) => {
+    const bookId = vocabPrefsRef.current.activeBookId || 'my-favorites';
+    const res = await fetch(
+      `/api/vocab/books/${encodeURIComponent(bookId)}/words/${encodeURIComponent(word)}`,
+      { method: 'DELETE' },
     );
+    if (!res.ok) return;
+    const data = (await res.json()) as { books?: WordbookSummary[]; sqlite?: SqlitePackageMeta };
+    if (data.books) setWordbooks(data.books);
+    if (data.sqlite) setSqliteMeta(data.sqlite);
+    const lower = word.toLowerCase();
+    clientInsightsCache.current.delete(lower);
+    setActiveBookEntries((prev) => prev.filter((e) => e.word.toLowerCase() !== lower));
+    if (bookId === 'my-favorites') {
+      setVocabEntries((prev) => prev.filter((e) => e.id !== normalizeVocabKey(word)));
+    }
   }, []);
 
-  const handleDeleteVocab = useCallback((id: string) => {
-    setVocabEntries((prev) => prev.filter((e) => e.id !== id));
-  }, []);
+  const handleCopyOrMoveWord = useCallback(
+    async (word: string, toBookId: string, move: boolean) => {
+      const fromBookId = vocabPrefsRef.current.activeBookId || 'my-favorites';
+      const res = await fetch(`/api/vocab/books/${encodeURIComponent(fromBookId)}/copy-word`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ word, toBookId, move }),
+      });
+      if (!res.ok) return;
+      clientInsightsCache.current.delete(word.toLowerCase());
+      const data = (await res.json()) as { books?: WordbookSummary[]; sqlite?: SqlitePackageMeta };
+      if (data.books) setWordbooks(data.books);
+      if (data.sqlite) setSqliteMeta(data.sqlite);
+      await loadBookWords(fromBookId);
+    },
+    [loadBookWords],
+  );
 
-  const handleImportVocab = useCallback((incoming: VocabEntry[]) => {
-    setVocabEntries((prev) => {
-      const map = new Map<string, VocabEntry>();
-      for (const e of prev) map.set(e.id, e);
-      for (const item of incoming) {
-        map.set(item.id, item);
+  const handleAddDictWordToBook = useCallback(
+    async (dictWord: DictionaryWord, targetBookId: string) => {
+      const res = await fetch(`/api/vocab/books/${encodeURIComponent(targetBookId)}/words`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          word: dictWord.word,
+          translation: dictWord.translation,
+          definition: dictWord.definition,
+          phoneticUk: dictWord.phoneticUk,
+          phoneticUs: dictWord.phoneticUs,
+          pos: dictWord.pos,
+          exchange: dictWord.exchange,
+          tag: dictWord.tag,
+          etymologySummary: dictWord.etymologySummary,
+          etymologyMnemonic: dictWord.etymologyMnemonic,
+          sourceTitle: 'ECDICT 词典速查',
+        }),
+      });
+      if (!res.ok) return;
+      clientInsightsCache.current.delete(dictWord.word.toLowerCase());
+      const data = (await res.json()) as {
+        entry?: BookWordEntry;
+        books?: WordbookSummary[];
+        sqlite?: SqlitePackageMeta;
+      };
+      if (data.books) setWordbooks(data.books);
+      if (data.sqlite) setSqliteMeta(data.sqlite);
+      if (vocabPrefsRef.current.activeBookId === targetBookId) {
+        await loadBookWords(targetBookId);
       }
-      return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
-    });
-    return incoming.length;
-  }, []);
-
-  const handleSeedStarterVocab = useCallback(() => {
-    setVocabEntries((prev) => {
-      const map = new Map<string, VocabEntry>();
-      for (const e of prev) map.set(e.id, e);
-      for (const item of STARTER_DEMO_VOCAB) {
-        if (!map.has(item.id)) map.set(item.id, item);
+      if (targetBookId === 'my-favorites' && data.entry) {
+        const mapped = bookWordToVocabEntry(data.entry);
+        setVocabEntries((prev) => [mapped, ...prev.filter((e) => e.id !== mapped.id)]);
       }
-      return Array.from(map.values());
-    });
-  }, []);
+    },
+    [loadBookWords],
+  );
+
+  const handleImportBookContent = useCallback(
+    async (content: string, format: 'json' | 'csv' | 'txt') => {
+      const bookId = vocabPrefsRef.current.activeBookId || 'my-favorites';
+      const res = await fetch(`/api/vocab/books/${encodeURIComponent(bookId)}/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content, format }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '导入词表失败');
+      clientInsightsCache.current.clear();
+      if (data.books) setWordbooks(data.books);
+      if (data.sqlite) setSqliteMeta(data.sqlite);
+      await loadBookWords(bookId);
+      return {
+        importedCount: Number(data.importedCount || 0),
+        matchedBaseCount: Number(data.matchedBaseCount || 0),
+      };
+    },
+    [loadBookWords],
+  );
+
+  const handleDownloadSqlite = useCallback(async () => {
+    try {
+      const sizeBytes = sqliteMeta?.fileSizeBytes || 0;
+      const sizeLabel =
+        sizeBytes >= 1024 * 1024
+          ? `${(sizeBytes / 1024 / 1024).toFixed(1)} MB`
+          : sizeBytes > 0
+            ? `${(sizeBytes / 1024).toFixed(1)} KB`
+            : '离线包';
+
+      // Stream large SQLite databases directly via native browser download to avoid buffering 170MB+ in JS RAM
+      const a = document.createElement('a');
+      a.href = '/api/vocab/sqlite/download';
+      a.download = 'lumina-ecdict-offline.sqlite';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => a.remove(), 4_000);
+
+      showDownloadToast(
+        'ok',
+        `正在流式下载自包含 SQLite 3 离线词库（约 ${sizeLabel} · 含 ${(sqliteMeta?.totalBaseWords || 0).toLocaleString()} 基础词条与全部词书）`,
+      );
+    } catch {
+      showDownloadToast('error', '下载 SQLite 离线包时发生异常，请重试。');
+    }
+  }, [showDownloadToast, sqliteMeta?.fileSizeBytes, sqliteMeta?.totalBaseWords]);
 
   const handleAuditionVoice = useCallback(
     (langKey: 'en-us' | 'en-gb' | 'zh' | 'mix', text: string, lang: string) =>
@@ -1442,9 +2457,10 @@ export default function App() {
             type="button"
             onClick={handleDownloadExtension}
             disabled={downloading}
+            title="下载完整 Chrome 插件包（内含 10 本离线考试词书与 38,354 词 ECDICT 离线核心词典）"
             className="px-4 py-2 rounded-xl text-xs font-medium bg-slate-950 text-white hover:bg-slate-800 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
-            {downloading ? '打包中…' : '下载插件 .zip'}
+            {downloading ? '打包词库中…' : '下载插件 .zip（含离线词库）'}
           </button>
         </div>
 
@@ -1493,7 +2509,7 @@ export default function App() {
           onSpeakText={handleSpeakHistory}
           vocabEntries={vocabEntries}
           vocabHighlightEnabled={vocabHighlightEnabled}
-          onMarkVocabMastered={(id) => handleSetVocabStatus(id, 'mastered')}
+          onMarkVocabMastered={handleMarkFavMastered}
         />
 
         <Suspense
@@ -1510,6 +2526,11 @@ export default function App() {
             onConfigChange={handleConfigChange}
             onSpeakText={handleSpeakHistory}
             speakingKey={speakingHistoryKey}
+            vocabSavedIds={vocabSavedIds}
+            wordbooks={wordbooks}
+            onToggleVocabEntry={handleToggleVocabFromReader}
+            onRecordReaderLookup={recordReadingLookupHit}
+            onInspectInDict={handleInspectWordInDict}
           />
         </Suspense>
 
@@ -1523,17 +2544,40 @@ export default function App() {
           }
         >
           <VocabStudio
-            entries={vocabEntries}
+            books={wordbooks}
+            activeBookId={vocabPrefs.activeBookId}
+            entries={activeBookEntries}
+            chapters={activeBookChapters}
+            pagination={activeBookPagination}
+            sqliteMeta={sqliteMeta}
+            prefs={vocabPrefs}
+            loadingBook={loadingBook}
             highlightEnabled={vocabHighlightEnabled}
             onToggleHighlight={() => setVocabHighlightEnabled((v) => !v)}
-            onGradeEntry={handleGradeVocab}
-            onSetStatus={handleSetVocabStatus}
-            onDeleteEntry={handleDeleteVocab}
-            onImportEntries={handleImportVocab}
-            onSeedStarterDemo={handleSeedStarterVocab}
+            onSelectBook={handleSelectWordbook}
+            onBookQueryChange={handleBookQueryChange}
+            onUpdatePrefs={handleUpdateVocabPrefs}
+            onToggleSectionFold={handleToggleSectionFold}
+            onSetAllSectionsFold={handleSetAllSectionsFold}
+            onCreateBook={handleCreateWordbook}
+            onUpdateBook={handleUpdateWordbook}
+            onDeleteBook={handleDeleteWordbook}
+            onResetBookProgress={handleResetBookProgress}
+            onGradeEntry={handleGradeBookWord}
+            onSetStatus={handleSetBookWordStatus}
+            onUpdateTags={handleUpdateBookWordTags}
+            onUpdateNote={handleUpdateBookWordNote}
+            onDeleteEntry={handleDeleteBookWord}
+            onCopyOrMoveWord={handleCopyOrMoveWord}
+            onAddDictWordToBook={handleAddDictWordToBook}
+            onImportContent={handleImportBookContent}
+            onDownloadSqlite={handleDownloadSqlite}
             onSpeakText={handleSpeakVocab}
             onStopSpeech={stopAudio}
             speakingKey={speakingHistoryKey}
+            externalLookupRequest={externalLookupRequest}
+            triggerMode={config.triggerMode}
+            onTriggerTranslate={handleTriggerTranslate}
           />
         </Suspense>
 
@@ -1574,7 +2618,7 @@ export default function App() {
 
       <footer className="border-t border-slate-900/[0.06] dark:border-white/[0.08] py-8">
         <div className="mx-auto max-w-[1160px] px-6 lg:px-8 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <span>Lumina Translate v1.6.1 · Chrome Manifest V3 划词翻译扩展</span>
+          <span>Lumina Translate v1.7.7 · Chrome Manifest V3 划词翻译扩展</span>
           <span>DeepSeek · 有道 · 必应 · Google · Gemini · Qwen · 微软免费神经语音</span>
         </div>
       </footer>
@@ -1614,9 +2658,20 @@ export default function App() {
         onToggleEtymology={handleTogglePopoverEtymology}
         onSelectCognate={handleSelectPopoverCognate}
         onBackWordTrail={handleBackWordTrail}
-        vocabSaved={Boolean(currentVocabEntry)}
-        vocabLookupCount={currentVocabEntry?.lookupCount || 0}
+        vocabSaved={Boolean(currentVocabEntry || (wordInsights?.dictInfo?.inBooks?.length || 0) > 0)}
+        vocabLookupCount={currentVocabEntry?.lookupCount || wordInsights?.dictInfo?.inBooks?.[0]?.lookupCount || 0}
+        vocabHotCount={currentHotLookupCount}
+        vocabDemoted={Boolean(
+          vocabDemotedWord &&
+            (vocabDemotedWord === normalizeVocabKey(sourceText) ||
+              vocabDemotedWord === normalizeVocabKey(wordInsights?.dictInfo?.canonicalWord || '')),
+        )}
+        wordbooks={wordbooks}
+        defaultTargetBookId="my-favorites"
         onToggleVocab={handleToggleCurrentVocab}
+        onToggleVocabInBook={handleToggleCurrentVocabInBook}
+        onInspectInDict={handleInspectWordInDict}
+        popoverFontSize={config.popoverFontSize}
       />
 
       {/* Verified ZIP Download Status Toast */}

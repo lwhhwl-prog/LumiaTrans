@@ -1,4 +1,4 @@
-# Lumina Translate Chrome Extension (v1.6.1)
+# Lumina Translate Chrome Extension (v1.7.7)
 
 轻量清晰的 Chrome 划词与双语文档翻译插件（Manifest V3），内置 2 组免配置免费翻译引擎（**微软必应翻译 / Google 翻译**）与默认免 Key 的 **微软 Edge 神经语音（Edge Neural TTS）**，同时支持 **DeepSeek / 有道翻译 / Gemini / Qwen** 大模型与词典引擎、**冰蓝紫晶无感单词本（静默温故 + 闪卡复习 + 磨耳朵连播）**，以及 **Google Cloud TTS / Gemini-TTS / 系统语音自动降级** 朗读。
 

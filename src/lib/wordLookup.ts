@@ -20,9 +20,10 @@ export function isWordEtymologyEligible(word: string | null | undefined): boolea
 
 export function loadEtymologyExpandedPref(): boolean {
   try {
-    return window.localStorage.getItem(ETYMOLOGY_EXPANDED_STORAGE_KEY) === '1';
+    const val = window.localStorage.getItem(ETYMOLOGY_EXPANDED_STORAGE_KEY);
+    return val !== '0';
   } catch {
-    return false;
+    return true;
   }
 }
 
