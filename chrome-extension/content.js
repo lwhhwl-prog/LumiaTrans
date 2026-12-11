@@ -44,6 +44,7 @@
   let wordTrail = [];
   let currentWordInsights = {
     word: '',
+    fromTarget: false,
     phoneticUs: '',
     phoneticUk: '',
     quickTranslation: '',
@@ -122,11 +123,14 @@
     }
     if (VOCAB_CJK_RE.test(src) && isEnglishVocabTerm(trans)) {
       const word = cleanEnglishVocabTerm(trans);
+      const insightsMatch =
+        currentWordInsights.word &&
+        normalizeVocabKey(currentWordInsights.word) === normalizeVocabKey(word);
       return {
         word,
         translation: src.slice(0, 320),
-        contextSentence: '',
-        contextSentenceZh: ''
+        contextSentence: insightsMatch ? currentWordInsights.exampleSentence || '' : '',
+        contextSentenceZh: insightsMatch ? currentWordInsights.exampleSentenceZh || '' : ''
       };
     }
     return null;
@@ -173,6 +177,20 @@
     const cleaned = String(raw || '').trim().replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, '');
     if (!cleaned || cleaned.length < 2 || cleaned.length > 36) return '';
     return /^[A-Za-z]+(?:-[A-Za-z]+)?$/.test(cleaned) ? cleaned : '';
+  }
+
+  function extractTranslatedEnglishWord(raw) {
+    const direct = extractLookupEnglishWord(raw);
+    if (direct) return direct;
+    const stripped = String(raw || '')
+      .trim()
+      .replace(/^[\s"'`“”‘’()[\]{}<>,.;:!?—–·]+|[\s"'`“”‘’()[\]{}<>,.;:!?—–·]+$/g, '')
+      .replace(/\s+/g, ' ');
+    const articleMatch = /^(?:a|an|the|to)\s+([A-Za-z]+(?:-[A-Za-z]+)?)$/i.exec(stripped);
+    if (articleMatch && articleMatch[1] && articleMatch[1].length >= 2 && articleMatch[1].length <= 36) {
+      return articleMatch[1];
+    }
+    return '';
   }
 
   function isContextValid() {
@@ -1156,15 +1174,47 @@
       color: var(--text-muted);
     }
 
+    .lumina-example-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+    }
+
     .lumina-example-en {
+      flex: 1;
+      min-width: 0;
       color: var(--text-primary);
       word-break: break-word;
     }
 
     .lumina-example-zh {
+      flex: 1;
+      min-width: 0;
       color: var(--text-muted);
       font-size: 0.93em;
       word-break: break-word;
+    }
+
+    .lumina-example-speak {
+      flex-shrink: 0;
+      width: 22px;
+      height: 22px;
+      margin-top: 1px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 140ms ease, color 140ms ease;
+    }
+
+    .lumina-example-speak:hover,
+    .lumina-example-speak.active {
+      background: var(--accent-soft);
+      color: var(--accent);
     }
 
     .lumina-error {
@@ -1498,7 +1548,7 @@
     close: ['M18 6L6 18', 'M6 6l12 12']
   };
 
-  let rootEl, backTrailBtn, langMetaEl, lookupMetaEl, sourceTextEl, phoneticRowEl, dictInfoEl, etymBoxEl, exampleBoxEl, targetContainerEl, sourceSpeakBtn, targetSpeakBtn, copyBtn, pinBtn, vocabBtn, youdaoDictLink, ttsHintEl, moreTriggerBtn, moreTriggerLabelEl, moreMenuEl, providerSwitchEl, providerPillEl;
+  let rootEl, backTrailBtn, langMetaEl, lookupMetaEl, sourceColEl, targetColEl, sourceTextEl, phoneticRowEl, dictInfoEl, etymBoxEl, exampleBoxEl, targetContainerEl, sourceSpeakBtn, targetSpeakBtn, copyBtn, pinBtn, vocabBtn, youdaoDictLink, ttsHintEl, moreTriggerBtn, moreTriggerLabelEl, moreMenuEl, providerSwitchEl, providerPillEl;
   let recallCardEl, recallWordEl, recallMetaEl, recallPhoneticEl, recallTransEl, recallSpeakBtn, recallMasterBtn, recallMuteSiteBtn;
   let providerBtns = {};
   let moreMenuBtns = {};
@@ -1878,13 +1928,13 @@
 
     const sourceBlock = document.createElement('div');
     sourceBlock.className = 'lumina-block';
-    const sourceCol = document.createElement('div');
-    sourceCol.className = 'lumina-source-col';
+    sourceColEl = document.createElement('div');
+    sourceColEl.className = 'lumina-source-col';
     sourceTextEl = document.createElement('div');
     sourceTextEl.className = 'lumina-source-text';
     phoneticRowEl = document.createElement('div');
     phoneticRowEl.className = 'lumina-phonetic-row';
-    sourceCol.append(sourceTextEl, phoneticRowEl);
+    sourceColEl.append(sourceTextEl, phoneticRowEl);
 
     sourceSpeakBtn = document.createElement('button');
     sourceSpeakBtn.className = 'lumina-icon-btn';
@@ -1894,15 +1944,18 @@
       e.stopPropagation();
       speakText('source');
     });
-    sourceBlock.append(sourceCol, sourceSpeakBtn);
+    sourceBlock.append(sourceColEl, sourceSpeakBtn);
 
     const divider = document.createElement('div');
     divider.className = 'lumina-divider';
 
     const targetBlock = document.createElement('div');
     targetBlock.className = 'lumina-block';
+    targetColEl = document.createElement('div');
+    targetColEl.className = 'lumina-source-col';
     targetContainerEl = document.createElement('div');
     targetContainerEl.className = 'lumina-target-text';
+    targetColEl.appendChild(targetContainerEl);
     targetSpeakBtn = document.createElement('button');
     targetSpeakBtn.className = 'lumina-icon-btn';
     targetSpeakBtn.title = '朗读译文（微软神经语音）';
@@ -1911,7 +1964,7 @@
       e.stopPropagation();
       speakText('target');
     });
-    targetBlock.append(targetContainerEl, targetSpeakBtn);
+    targetBlock.append(targetColEl, targetSpeakBtn);
 
     dictInfoEl = document.createElement('div');
     dictInfoEl.className = 'lumina-dict-block';
@@ -2428,6 +2481,9 @@
     if (phoneticRowEl) {
       phoneticRowEl.querySelectorAll('.lumina-phonetic-btn.active').forEach((b) => b.classList.remove('active'));
     }
+    if (exampleBoxEl) {
+      exampleBoxEl.querySelectorAll('.lumina-example-speak.active').forEach((b) => b.classList.remove('active'));
+    }
     if (recallSpeakBtn) {
       recallSpeakBtn.classList.remove('active');
     }
@@ -2659,9 +2715,9 @@
     );
   }
 
-  async function speakAccentWord(word, accent, btnEl) {
+  async function speakAccentWord(word, accent, btnEl, roleOverride) {
     if (!word) return;
-    const roleKey = `accent-${accent}`;
+    const roleKey = roleOverride || `accent-${accent}`;
     if (activeAudioRole === roleKey) {
       stopAudio();
       return;
@@ -2672,8 +2728,9 @@
     activeAudioRole = roleKey;
     if (btnEl) btnEl.classList.add('active');
 
+    const englishAccent = accent === 'en-GB' ? 'en-GB' : settings.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
     safeSendMessage(
-      { type: 'LUMINA_TTS', payload: { text: word, lang: accent, englishAccent: accent } },
+      { type: 'LUMINA_TTS', payload: { text: word, lang: accent, englishAccent } },
       async (response) => {
         if (reqId !== speechRequestSeq) return;
         if (!response?.ok) {
@@ -2765,6 +2822,10 @@
 
   function renderPhoneticStrip() {
     if (!phoneticRowEl) return;
+    const hostCol = currentWordInsights.fromTarget && targetColEl ? targetColEl : sourceColEl;
+    if (hostCol && phoneticRowEl.parentElement !== hostCol) {
+      hostCol.appendChild(phoneticRowEl);
+    }
     const { word, phoneticUs, phoneticUk } = currentWordInsights;
     if (!word || (!phoneticUs && !phoneticUk)) {
       phoneticRowEl.textContent = '';
@@ -2835,7 +2896,7 @@
       persistEtymologyExpanded(nextExpanded);
       if (nextExpanded) {
         if (!currentWordInsights.etymology && !currentWordInsights.loadingEtymology) {
-          fetchWordInsightsForCard(word, true);
+          fetchWordInsightsForCard(word, true, currentWordInsights.fromTarget);
         } else {
           renderWordEtymologySection(true);
         }
@@ -3002,38 +3063,75 @@
         const lbl = document.createElement('div');
         lbl.className = 'lumina-example-label';
         lbl.textContent = '例句';
+
+        const enRow = document.createElement('div');
+        enRow.className = 'lumina-example-row';
         const en = document.createElement('div');
         en.className = 'lumina-example-en';
         en.textContent = currentWordInsights.exampleSentence;
-        exampleBoxEl.append(lbl, en);
+        const enSpeakBtn = document.createElement('button');
+        enSpeakBtn.type = 'button';
+        enSpeakBtn.className = 'lumina-example-speak';
+        enSpeakBtn.title = '朗读英文例句';
+        enSpeakBtn.setAttribute('aria-label', '朗读英文例句');
+        enSpeakBtn.appendChild(createSvg(ICONS.speaker, 13));
+        const exEnText = currentWordInsights.exampleSentence;
+        enSpeakBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const enAccent = settings.tts?.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+          speakAccentWord(exEnText, enAccent, enSpeakBtn, 'example-en');
+        });
+        enRow.append(en, enSpeakBtn);
+        exampleBoxEl.append(lbl, enRow);
+
         if (currentWordInsights.exampleSentenceZh) {
+          const zhRow = document.createElement('div');
+          zhRow.className = 'lumina-example-row';
           const zh = document.createElement('div');
           zh.className = 'lumina-example-zh';
           zh.textContent = currentWordInsights.exampleSentenceZh;
-          exampleBoxEl.appendChild(zh);
+          const zhSpeakBtn = document.createElement('button');
+          zhSpeakBtn.type = 'button';
+          zhSpeakBtn.className = 'lumina-example-speak';
+          zhSpeakBtn.title = '朗读中文例句';
+          zhSpeakBtn.setAttribute('aria-label', '朗读中文例句');
+          zhSpeakBtn.appendChild(createSvg(ICONS.speaker, 13));
+          const exZhText = currentWordInsights.exampleSentenceZh;
+          zhSpeakBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            speakAccentWord(exZhText, 'zh-CN', zhSpeakBtn, 'example-zh');
+          });
+          zhRow.append(zh, zhSpeakBtn);
+          exampleBoxEl.appendChild(zhRow);
         }
         exampleBoxEl.classList.add('visible');
       }
     }
   }
 
-  function fetchWordInsightsForCard(word, forceEtymology = false) {
+  function clearWordInsights() {
+    wordInsightsSeq += 1;
+    currentWordInsights = {
+      word: '',
+      fromTarget: false,
+      phoneticUs: '',
+      phoneticUk: '',
+      quickTranslation: '',
+      exampleSentence: '',
+      exampleSentenceZh: '',
+      dictInfo: null,
+      etymology: null,
+      loadingEtymology: false
+    };
+    renderPhoneticStrip();
+    renderWordDictAndExample();
+    renderWordEtymologySection();
+  }
+
+  function fetchWordInsightsForCard(word, forceEtymology = false, fromTarget = false) {
     const clean = extractLookupEnglishWord(word);
     if (!clean) {
-      currentWordInsights = {
-        word: '',
-        phoneticUs: '',
-        phoneticUk: '',
-        quickTranslation: '',
-        exampleSentence: '',
-        exampleSentenceZh: '',
-        dictInfo: null,
-        etymology: null,
-        loadingEtymology: false
-      };
-      renderPhoneticStrip();
-      renderWordDictAndExample();
-      renderWordEtymologySection();
+      clearWordInsights();
       return;
     }
     const wantEtymology = forceEtymology || etymologyExpanded;
@@ -3041,6 +3139,7 @@
       currentWordInsights.word.toLowerCase() === clean.toLowerCase() &&
       (!wantEtymology || currentWordInsights.etymology)
     ) {
+      currentWordInsights.fromTarget = Boolean(fromTarget);
       renderPhoneticStrip();
       renderWordDictAndExample();
       renderWordEtymologySection();
@@ -3051,6 +3150,7 @@
     const isSameWord = currentWordInsights.word.toLowerCase() === clean.toLowerCase();
     currentWordInsights = {
       word: clean,
+      fromTarget: Boolean(fromTarget),
       phoneticUs: isSameWord ? currentWordInsights.phoneticUs : '',
       phoneticUk: isSameWord ? currentWordInsights.phoneticUk : '',
       quickTranslation: isSameWord ? currentWordInsights.quickTranslation : '',
@@ -3250,12 +3350,9 @@
 
     const lookupWord = extractLookupEnglishWord(text);
     if (lookupWord) {
-      fetchWordInsightsForCard(lookupWord, false);
+      fetchWordInsightsForCard(lookupWord, false, false);
     } else {
-      wordInsightsSeq += 1;
-      currentWordInsights = { word: '', phoneticUs: '', phoneticUk: '', etymology: null, loadingEtymology: false };
-      renderPhoneticStrip();
-      renderWordEtymologySection();
+      clearWordInsights();
     }
 
     const payload = {
@@ -3275,6 +3372,7 @@
           if (reqSeq !== translateRequestSeq) return;
           if (cardEl) cardEl.classList.remove('is-loading');
           if (!response?.ok) {
+            if (!lookupWord) clearWordInsights();
             showInlineError(response?.error || '翻译请求失败', Boolean(response?.contextInvalidated));
             return;
           }
@@ -3291,6 +3389,22 @@
           updateTtsHint(overrideFallbackNotice || d.fallbackNotice || '');
           langMetaEl.textContent = `${d.sourceLang.startsWith('zh') ? '中文' : d.sourceLang.split('-')[0].toUpperCase()} ⇄ ${d.targetLang.startsWith('zh') ? '中文' : d.targetLang.split('-')[0].toUpperCase()}`;
           targetContainerEl.textContent = d.translatedText;
+
+          // When translating Chinese -> single English word, automatically fetch full word insights (phonetics, POS, definitions, etymology, bilingual examples)
+          if (!lookupWord) {
+            const translatedWord =
+              d.targetLang && d.targetLang.startsWith('en')
+                ? extractTranslatedEnglishWord(d.translatedText)
+                : '';
+            if (translatedWord) {
+              fetchWordInsightsForCard(translatedWord, false, true);
+              if (youdaoDictLink) {
+                youdaoDictLink.href = `https://dict.youdao.com/w/${encodeURIComponent(translatedWord)}/`;
+              }
+            } else {
+              clearWordInsights();
+            }
+          }
 
           // Refresh crystal bookmark visibility once translation arrives (e.g. Chinese -> English phrase)
           updateVocabButtonUI(false);

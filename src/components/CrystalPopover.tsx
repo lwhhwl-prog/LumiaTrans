@@ -13,6 +13,7 @@ import { PhoneticAccentStrip, WordEtymologyBlock } from './WordEtymologyBlock';
 import { BorderBeamOverlay, ElasticPillIndicator, useElasticPill } from './GlassMotionPrimitives';
 import { CrystalBookmarkIcon } from './CrystalBookmarkIcon';
 import { isVocabEligible } from '../lib/vocab';
+import { extractLookupEnglishWord } from '../lib/wordLookup';
 import { parseDefinitionLines, parseEcdictTags, type WordbookSummary } from '../lib/vocabPrefs';
 
 export interface PopoverAnchor {
@@ -54,6 +55,7 @@ interface CrystalPopoverProps {
   onOpenSettings: () => void;
   onSpeak: (role: 'source' | 'target') => void;
   onSpeakAccent?: (word: string, accent: 'en-US' | 'en-GB') => void;
+  onSpeakSentence?: (text: string, lang: 'en-US' | 'en-GB' | 'zh-CN') => void;
   onToggleEtymology?: () => void;
   onSelectCognate?: (word: string) => void;
   onBackWordTrail?: () => void;
@@ -182,6 +184,7 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
   onOpenSettings,
   onSpeak,
   onSpeakAccent,
+  onSpeakSentence,
   onToggleEtymology,
   onSelectCognate,
   onBackWordTrail,
@@ -677,9 +680,9 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                     </AnimatePresence>
                   </>
                 )}
-                {sourceText.trim() && (
+                {(wordInsights?.word || sourceText.trim()) && (
                   <a
-                    href={`https://dict.youdao.com/w/${encodeURIComponent(sourceText.trim())}/`}
+                    href={`https://dict.youdao.com/w/${encodeURIComponent((wordInsights?.word || sourceText).trim())}/`}
                     target="_blank"
                     rel="noopener noreferrer"
                     title="前往网页版有道词典查询"
@@ -739,143 +742,159 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
                 size.height ? '' : 'max-h-[420px]'
               }`}
             >
-              {/* Source text row + US-first dual phonetics for single English word */}
-              <div className="space-y-1">
-                <div className="flex items-start justify-between gap-2.5">
-                  <p
-                    style={{ fontSize: `${Math.max(11, baseFs - 0.5)}px` }}
-                    className="leading-relaxed text-slate-700 dark:text-slate-200 font-medium break-words flex-1"
-                  >
-                    {sourceText}
-                  </p>
-                  <VoiceButton
-                    role="source"
-                    label="朗读原文"
-                    active={speakingRole === 'source'}
-                    loading={loadingAudioRole === 'source'}
-                    disabled={!sourceText}
-                    onClick={handleSpeakSource}
-                  />
-                </div>
-                {wordInsights && (wordInsights.phoneticUs || wordInsights.phoneticUk) && onSpeakAccent && (
-                  <PhoneticAccentStrip
-                    word={wordInsights.word}
-                    phoneticUs={wordInsights.phoneticUs}
-                    phoneticUk={wordInsights.phoneticUk}
-                    activeAccent={activeAccent}
-                    loadingAccent={loadingAccent}
-                    onSpeakAccent={onSpeakAccent}
-                    compact
-                  />
-                )}
-                {/* Quiet SQLite ECDICT metadata strip (lemma, POS summary, exam tags, wordbook membership) */}
-                {wordInsights?.dictInfo && (() => {
-                  const di = wordInsights.dictInfo;
-                  const tags = parseEcdictTags(di.tag);
-                  const metaParts: string[] = [];
-                  if (di.matchedViaLemma) metaParts.push(`原形 ${di.canonicalWord}`);
-                  if (di.pos) metaParts.push(di.pos);
-                  if (tags.length > 0) metaParts.push(tags.slice(0, 4).map((t) => t.label).join(' / '));
-                  if (di.collins && di.collins > 0) metaParts.push(`柯林斯 ${'★'.repeat(Math.min(5, di.collins))}`);
-                  if (di.oxford === 1) metaParts.push('牛津 3000');
-                  const hasBooks = di.inBooks && di.inBooks.length > 0;
-                  if (metaParts.length === 0 && !hasBooks && !vocabDemoted && !di.demotedFromMastered) {
-                    return null;
-                  }
-                  return (
-                    <div className="pt-0.5 space-y-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
-                      {metaParts.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                          {metaParts.map((part, i) => (
-                            <React.Fragment key={i}>
-                              {i > 0 && <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>}
-                              <span
-                                className={
-                                  part.startsWith('原形 ')
-                                    ? 'text-[#0071e3] dark:text-[#60aeff] font-medium'
-                                    : ''
-                                }
-                              >
-                                {part}
-                              </span>
-                            </React.Fragment>
-                          ))}
-                        </div>
-                      )}
-                      {(hasBooks || vocabDemoted || di.demotedFromMastered) && (
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          {hasBooks && (
-                            <span className="text-emerald-700 dark:text-emerald-400 truncate">
-                              已收录：{di.inBooks.slice(0, 3).map((b) => b.name).join(' / ')}
-                              {di.inBooks.length > 3 ? ` 等 ${di.inBooks.length} 本` : ''}
-                            </span>
+              {(() => {
+                const insightsForTarget = Boolean(wordInsights && !extractLookupEnglishWord(sourceText));
+                const renderInsightsHeaderStrip = () => (
+                  <>
+                    {wordInsights && (wordInsights.phoneticUs || wordInsights.phoneticUk) && onSpeakAccent && (
+                      <PhoneticAccentStrip
+                        word={wordInsights.word}
+                        phoneticUs={wordInsights.phoneticUs}
+                        phoneticUk={wordInsights.phoneticUk}
+                        activeAccent={activeAccent}
+                        loadingAccent={loadingAccent}
+                        onSpeakAccent={onSpeakAccent}
+                        compact
+                      />
+                    )}
+                    {/* Quiet SQLite ECDICT metadata strip (lemma, POS summary, exam tags, wordbook membership) */}
+                    {wordInsights?.dictInfo && (() => {
+                      const di = wordInsights.dictInfo;
+                      const tags = parseEcdictTags(di.tag);
+                      const metaParts: string[] = [];
+                      if (di.matchedViaLemma) metaParts.push(`原形 ${di.canonicalWord}`);
+                      if (di.pos) metaParts.push(di.pos);
+                      if (tags.length > 0) metaParts.push(tags.slice(0, 4).map((t) => t.label).join(' / '));
+                      if (di.collins && di.collins > 0) metaParts.push(`柯林斯 ${'★'.repeat(Math.min(5, di.collins))}`);
+                      if (di.oxford === 1) metaParts.push('牛津 3000');
+                      const hasBooks = di.inBooks && di.inBooks.length > 0;
+                      if (metaParts.length === 0 && !hasBooks && !vocabDemoted && !di.demotedFromMastered) {
+                        return null;
+                      }
+                      return (
+                        <div className="pt-0.5 space-y-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                          {metaParts.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                              {metaParts.map((part, i) => (
+                                <React.Fragment key={i}>
+                                  {i > 0 && <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>}
+                                  <span
+                                    className={
+                                      part.startsWith('原形 ')
+                                        ? 'text-[#0071e3] dark:text-[#60aeff] font-medium'
+                                        : ''
+                                    }
+                                  >
+                                    {part}
+                                  </span>
+                                </React.Fragment>
+                              ))}
+                            </div>
                           )}
-                          {(vocabDemoted || di.demotedFromMastered) && (
-                            <span className="text-amber-600 dark:text-amber-400 font-medium">
-                              复查已退回待复习
-                            </span>
+                          {(hasBooks || vocabDemoted || di.demotedFromMastered) && (
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              {hasBooks && (
+                                <span className="text-emerald-700 dark:text-emerald-400 truncate">
+                                  已收录：{di.inBooks.slice(0, 3).map((b) => b.name).join(' / ')}
+                                  {di.inBooks.length > 3 ? ` 等 ${di.inBooks.length} 本` : ''}
+                                </span>
+                              )}
+                              {(vocabDemoted || di.demotedFromMastered) && (
+                                <span className="text-amber-600 dark:text-amber-400 font-medium">
+                                  复查已退回待复习
+                                </span>
+                              )}
+                            </div>
                           )}
                         </div>
-                      )}
-                    </div>
-                  );
-                })()}
-              </div>
+                      );
+                    })()}
+                  </>
+                );
 
-              <div className="h-px bg-gradient-to-r from-transparent via-slate-900/[0.09] dark:via-white/[0.12] to-transparent" />
-
-              {/* Translated text row */}
-              <div className="flex items-start justify-between gap-2.5 min-h-[38px]">
-                <div className="flex-1 min-w-0">
-                  {loading ? (
-                    <div className="space-y-2 py-1" aria-busy="true" aria-label="正在翻译">
-                      <div className="h-3.5 w-[92%] rounded-md crystal-shimmer" />
-                      <div className="h-3.5 w-[68%] rounded-md crystal-shimmer" />
-                    </div>
-                  ) : error ? (
-                    <div className="space-y-2">
-                      <div className="flex items-start gap-2 text-[13px] leading-relaxed text-rose-600 dark:text-rose-400">
-                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                        <span>{error}</span>
+                return (
+                  <>
+                    {/* Source text row + US-first dual phonetics when source is a single English word */}
+                    <div className="space-y-1">
+                      <div className="flex items-start justify-between gap-2.5">
+                        <p
+                          style={{ fontSize: `${Math.max(11, baseFs - 0.5)}px` }}
+                          className="leading-relaxed text-slate-700 dark:text-slate-200 font-medium break-words flex-1"
+                        >
+                          {sourceText}
+                        </p>
+                        <VoiceButton
+                          role="source"
+                          label="朗读原文"
+                          active={speakingRole === 'source'}
+                          loading={loadingAudioRole === 'source'}
+                          disabled={!sourceText}
+                          onClick={handleSpeakSource}
+                        />
                       </div>
-                      {missingEnvProvider && (
-                        <div className="flex flex-wrap items-center gap-3">
-                          <button
-                            type="button"
-                            onClick={() => onSwitchProvider('bing')}
-                            className="text-xs font-medium text-[#0071e3] dark:text-[#60aeff] hover:underline cursor-pointer"
-                          >
-                            一键切换免 Key 必应翻译 →
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onSwitchProvider('gemini')}
-                            className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-[#0071e3] dark:hover:text-[#60aeff] hover:underline cursor-pointer"
-                          >
-                            或切换 Gemini
-                          </button>
-                        </div>
-                      )}
+                      {!insightsForTarget && renderInsightsHeaderStrip()}
                     </div>
-                  ) : (
-                    <p
-                      style={{ fontSize: `${baseFs + 0.5}px` }}
-                      className="leading-[1.6] font-medium text-slate-950 dark:text-white break-words whitespace-pre-wrap"
-                    >
-                      {translatedText}
-                    </p>
-                  )}
-                </div>
 
-                <VoiceButton
-                  role="target"
-                  label="朗读译文"
-                  active={speakingRole === 'target'}
-                  loading={loadingAudioRole === 'target'}
-                  disabled={loading || !translatedText}
-                  onClick={handleSpeakTarget}
-                />
-              </div>
+                    <div className="h-px bg-gradient-to-r from-transparent via-slate-900/[0.09] dark:via-white/[0.12] to-transparent" />
+
+                    {/* Translated text row + US-first dual phonetics when target is a single English word (ZH -> EN) */}
+                    <div className="space-y-1">
+                      <div className="flex items-start justify-between gap-2.5 min-h-[38px]">
+                        <div className="flex-1 min-w-0">
+                          {loading ? (
+                            <div className="space-y-2 py-1" aria-busy="true" aria-label="正在翻译">
+                              <div className="h-3.5 w-[92%] rounded-md crystal-shimmer" />
+                              <div className="h-3.5 w-[68%] rounded-md crystal-shimmer" />
+                            </div>
+                          ) : error ? (
+                            <div className="space-y-2">
+                              <div className="flex items-start gap-2 text-[13px] leading-relaxed text-rose-600 dark:text-rose-400">
+                                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                                <span>{error}</span>
+                              </div>
+                              {missingEnvProvider && (
+                                <div className="flex flex-wrap items-center gap-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => onSwitchProvider('bing')}
+                                    className="text-xs font-medium text-[#0071e3] dark:text-[#60aeff] hover:underline cursor-pointer"
+                                  >
+                                    一键切换免 Key 必应翻译 →
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onSwitchProvider('gemini')}
+                                    className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-[#0071e3] dark:hover:text-[#60aeff] hover:underline cursor-pointer"
+                                  >
+                                    或切换 Gemini
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <p
+                              style={{ fontSize: `${baseFs + 0.5}px` }}
+                              className="leading-[1.6] font-medium text-slate-950 dark:text-white break-words whitespace-pre-wrap"
+                            >
+                              {translatedText}
+                            </p>
+                          )}
+                        </div>
+
+                        <VoiceButton
+                          role="target"
+                          label="朗读译文"
+                          active={speakingRole === 'target'}
+                          loading={loadingAudioRole === 'target'}
+                          disabled={loading || !translatedText}
+                          onClick={handleSpeakTarget}
+                        />
+                      </div>
+                      {!loading && !error && insightsForTarget && renderInsightsHeaderStrip()}
+                    </div>
+                  </>
+                );
+              })()}
 
               {/* Complete Single-Word POS & Multi-Sense Definitions (Chinese + English) */}
               {wordInsights?.dictInfo && (wordInsights.dictInfo.translation || wordInsights.dictInfo.definition) && (() => {
@@ -935,16 +954,42 @@ export const CrystalPopover: React.FC<CrystalPopoverProps> = React.memo(({
               {wordInsights?.exampleSentence && (
                 <div
                   style={{ fontSize: `${Math.max(11, baseFs - 1.5)}px` }}
-                  className="pt-2 border-t border-slate-900/[0.06] dark:border-white/[0.08] space-y-0.5 leading-relaxed"
+                  className="pt-2 border-t border-slate-900/[0.06] dark:border-white/[0.08] space-y-1 leading-relaxed"
                 >
                   <div className="text-[11px] font-medium text-slate-400 dark:text-slate-500">例句</div>
-                  <p className="text-slate-700 dark:text-slate-200 break-words">
-                    {wordInsights.exampleSentence}
-                  </p>
-                  {wordInsights.exampleSentenceZh && (
-                    <p className="text-[0.93em] text-slate-500 dark:text-slate-400 break-words">
-                      {wordInsights.exampleSentenceZh}
+                  <div className="flex items-start gap-1.5">
+                    <p className="flex-1 min-w-0 text-slate-700 dark:text-slate-200 break-words">
+                      {wordInsights.exampleSentence}
                     </p>
+                    {onSpeakSentence && (
+                      <button
+                        type="button"
+                        onClick={() => onSpeakSentence(wordInsights.exampleSentence!, 'en-US')}
+                        title="朗读英文例句"
+                        aria-label="朗读英文例句"
+                        className="shrink-0 w-6 h-6 mt-0.5 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09] transition-colors cursor-pointer"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" strokeWidth={1.9} />
+                      </button>
+                    )}
+                  </div>
+                  {wordInsights.exampleSentenceZh && (
+                    <div className="flex items-start gap-1.5">
+                      <p className="flex-1 min-w-0 text-[0.93em] text-slate-500 dark:text-slate-400 break-words">
+                        {wordInsights.exampleSentenceZh}
+                      </p>
+                      {onSpeakSentence && (
+                        <button
+                          type="button"
+                          onClick={() => onSpeakSentence(wordInsights.exampleSentenceZh!, 'zh-CN')}
+                          title="朗读中文例句"
+                          aria-label="朗读中文例句"
+                          className="shrink-0 w-6 h-6 mt-0.5 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-[#0071e3] hover:bg-slate-900/[0.05] dark:hover:text-[#60aeff] dark:hover:bg-white/[0.09] transition-colors cursor-pointer"
+                        >
+                          <Volume2 className="w-3.5 h-3.5" strokeWidth={1.9} />
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               )}

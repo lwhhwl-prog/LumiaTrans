@@ -882,20 +882,33 @@ export const VocabStudyWorkbench: React.FC<VocabStudyWorkbenchProps> = ({
 
         {/* Bilingual example */}
         {ex?.en && (
-          <div className="rounded-xl bg-[#F5F1E8] px-4 py-3 space-y-1">
+          <div className="rounded-xl bg-[#F5F1E8] px-4 py-3 space-y-1.5">
             <div className="flex items-start justify-between gap-3">
               <p className="text-[14px] leading-relaxed text-[#1F2421]">{ex.en}</p>
               <button
                 type="button"
                 onClick={() => onSpeakText(ex.en, 'en-US', `study-ex-${entry.word}`)}
                 className="p-1.5 rounded-lg text-[#535C56] hover:text-[#1E4D3B] hover:bg-white/70 transition-colors shrink-0 cursor-pointer"
-                title="朗读例句"
-                aria-label="朗读例句"
+                title="朗读英文例句"
+                aria-label="朗读英文例句"
               >
                 <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </div>
-            {ex.zh && <p className="text-[13px] text-[#535C56] leading-relaxed">{ex.zh}</p>}
+            {ex.zh && (
+              <div className="flex items-start justify-between gap-3">
+                <p className="text-[13px] text-[#535C56] leading-relaxed">{ex.zh}</p>
+                <button
+                  type="button"
+                  onClick={() => onSpeakText(ex.zh, 'zh-CN', `study-ex-zh-${entry.word}`)}
+                  className="p-1.5 rounded-lg text-[#535C56] hover:text-[#1E4D3B] hover:bg-white/70 transition-colors shrink-0 cursor-pointer"
+                  title="朗读中文例句"
+                  aria-label="朗读中文例句"
+                >
+                  <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1640,11 +1653,35 @@ export const VocabStudyWorkbench: React.FC<VocabStudyWorkbenchProps> = ({
               {mode === 'cloze' && clozeData && (
                 <div className="space-y-5">
                   <div className="rounded-xl bg-[#F6F2E9] px-5 py-5 space-y-2.5">
-                    <p className="text-[18px] sm:text-[20px] leading-relaxed font-medium text-[#1F2421]">
-                      {clozeResult === 'idle' ? clozeData.masked : clozeData.en}
-                    </p>
+                    <div className="flex items-start justify-between gap-3">
+                      <p className="text-[18px] sm:text-[20px] leading-relaxed font-medium text-[#1F2421]">
+                        {clozeResult === 'idle' ? clozeData.masked : clozeData.en}
+                      </p>
+                      {clozeResult !== 'idle' && clozeData.en && (
+                        <button
+                          type="button"
+                          onClick={() => onSpeakText(clozeData.en, 'en-US', `study-cloze-ex-${currentCard.word}`)}
+                          className="p-1.5 rounded-lg text-[#535C56] hover:text-[#1E4D3B] hover:bg-white/70 transition-colors shrink-0 cursor-pointer mt-0.5"
+                          title="朗读完整英文例句"
+                          aria-label="朗读完整英文例句"
+                        >
+                          <Volume2 className="w-4 h-4" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
                     {showClozeZh && clozeData.zh && (
-                      <p className="text-[14px] text-[#535C56] leading-relaxed">{clozeData.zh}</p>
+                      <div className="flex items-start justify-between gap-3">
+                        <p className="text-[14px] text-[#535C56] leading-relaxed">{clozeData.zh}</p>
+                        <button
+                          type="button"
+                          onClick={() => onSpeakText(clozeData.zh, 'zh-CN', `study-cloze-zh-${currentCard.word}`)}
+                          className="p-1.5 rounded-lg text-[#535C56] hover:text-[#1E4D3B] hover:bg-white/70 transition-colors shrink-0 cursor-pointer"
+                          title="朗读中文例句"
+                          aria-label="朗读中文例句"
+                        >
+                          <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
                     )}
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[12.5px] text-[#7B847E]">
                       <span>

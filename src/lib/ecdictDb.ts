@@ -314,14 +314,71 @@ function parseCsvLine(line: string): string[] {
 
 class LocalEcdictSqlite {
   private readonly dbPath: string;
-  private readonly db: DatabaseSync;
+  private db: DatabaseSync;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    this.db = new DatabaseSync(dbPath);
-    this.initSchema();
-    this.seedDefaults();
+    this.db = this.openHealthyDatabase(dbPath);
+    try {
+      this.initSchema();
+      this.seedDefaults();
+      this.hydrateFromBundledOfflineFilesIfNeeded();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/malformed|corrupt|not a database/i.test(msg)) {
+        console.warn('[ecdictDb] Detected corrupted SQLite during startup, rebuilding from bundled offline dictionary...');
+        this.recreateCorruptedDatabase();
+        this.initSchema();
+        this.seedDefaults();
+        this.hydrateFromBundledOfflineFilesIfNeeded();
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  private openHealthyDatabase(dbPath: string): DatabaseSync {
+    const db = new DatabaseSync(dbPath);
+    try {
+      const checkRow = db.prepare('PRAGMA quick_check').get() as Record<string, unknown> | undefined;
+      const status = checkRow ? String(Object.values(checkRow)[0] || '').toLowerCase() : 'ok';
+      if (status !== 'ok') {
+        throw new Error(`SQLite quick_check failed: ${status}`);
+      }
+      return db;
+    } catch (err) {
+      console.warn('[ecdictDb] SQLite integrity check failed, recreating database cleanly:', err);
+      try {
+        db.close();
+      } catch {
+        // ignore close errors
+      }
+      for (const suffix of ['', '-wal', '-shm']) {
+        try {
+          fs.unlinkSync(`${dbPath}${suffix}`);
+        } catch {
+          // ignore missing files
+        }
+      }
+      return new DatabaseSync(dbPath);
+    }
+  }
+
+  private recreateCorruptedDatabase(): void {
+    try {
+      this.db.close();
+    } catch {
+      // ignore close errors
+    }
+    for (const suffix of ['', '-wal', '-shm']) {
+      try {
+        fs.unlinkSync(`${this.dbPath}${suffix}`);
+      } catch {
+        // ignore missing files
+      }
+    }
+    this.db = new DatabaseSync(this.dbPath);
   }
 
   private initSchema(): void {
@@ -516,6 +573,245 @@ class LocalEcdictSqlite {
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
+    }
+  }
+
+  /**
+   * When the local 193 MB full SQLite file isn't present (e.g. after a fresh GitHub clone
+   * or container restart where `data/*.sqlite` is gitignored), automatically hydrate SQLite
+   * from the committed `chrome-extension/data/ecdict-core.json` (38,626 words + 58,153 lemmas)
+   * and `chrome-extension/data/wordbooks.json` (11 preset exam wordbooks, 54,839 mappings)
+   * in ~1.5 seconds so both Web Studio and Extension ZIP have full wordbooks immediately.
+   */
+  private hydrateFromBundledOfflineFilesIfNeeded(): void {
+    const countRow = this.db.prepare(`SELECT COUNT(*) AS cnt FROM words`).get() as { cnt?: number } | undefined;
+    const wordCount = Number(countRow?.cnt || 0);
+    if (wordCount >= 5000) return;
+
+    const extDataDir = path.resolve(process.cwd(), 'chrome-extension', 'data');
+    const corePath = path.join(extDataDir, 'ecdict-core.json');
+    const booksPath = path.join(extDataDir, 'wordbooks.json');
+    if (!fs.existsSync(corePath) || !fs.existsSync(booksPath)) return;
+
+    let coreParsed: {
+      dict?: Record<string, unknown[]>;
+      lemmas?: Record<string, string>;
+    };
+    let booksParsed: {
+      books?: Array<{
+        id: string;
+        name: string;
+        category?: string;
+        description?: string;
+        words?: Array<string | [string, string]>;
+      }>;
+    };
+
+    try {
+      coreParsed = JSON.parse(fs.readFileSync(corePath, 'utf-8')) as typeof coreParsed;
+      booksParsed = JSON.parse(fs.readFileSync(booksPath, 'utf-8')) as typeof booksParsed;
+    } catch (err) {
+      console.warn('[ecdictDb] Failed to parse bundled offline JSONs for hydration:', err);
+      return;
+    }
+
+    const dictObj = coreParsed.dict || {};
+    const lemmasObj = coreParsed.lemmas || {};
+    const booksList = Array.isArray(booksParsed.books) ? booksParsed.books : [];
+    const dictKeys = Object.keys(dictObj);
+    if (dictKeys.length < 1000 || booksList.length === 0) return;
+
+    const stageLabelMap: Record<string, string> = {
+      'preset-primary': 'K12 · 小学',
+      'preset-junior': 'K12 · 初中',
+      'preset-senior': 'K12 · 高中',
+      'preset-cet4': '大学 · 四级',
+      'preset-cet6': '大学 · 六级',
+      'preset-kaoyan': '大学 · 考研',
+      'preset-toefl': '留学 · 托福',
+      'preset-toefl-xdf': '留学 · 托福分类',
+      'preset-ielts': '留学 · 雅思',
+      'preset-gre': '留学 · GRE',
+      'preset-toeic': '职场 · 托业',
+    };
+    const sortOrderMap: Record<string, number> = {
+      'preset-primary': 10,
+      'preset-junior': 20,
+      'preset-senior': 30,
+      'preset-cet4': 40,
+      'preset-cet6': 50,
+      'preset-kaoyan': 60,
+      'preset-toefl': 70,
+      'preset-toefl-xdf': 72,
+      'preset-ielts': 75,
+      'preset-gre': 80,
+      'preset-toeic': 90,
+    };
+
+    const now = Date.now();
+    const upsertWord = this.db.prepare(`
+      INSERT INTO words (
+        word, sw, phonetic, phonetic_uk, phonetic_us, definition, translation, pos,
+        collins, oxford, tag, bnc, frq, exchange, etymology_summary, etymology_mnemonic,
+        cognates_json, examples_json, source, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ecdict-core-bundle', ?)
+      ON CONFLICT(word) DO UPDATE SET
+        phonetic = CASE WHEN excluded.phonetic != '' THEN excluded.phonetic ELSE words.phonetic END,
+        phonetic_us = CASE WHEN words.phonetic_us != '' THEN words.phonetic_us ELSE excluded.phonetic_us END,
+        phonetic_uk = CASE WHEN words.phonetic_uk != '' THEN words.phonetic_uk ELSE excluded.phonetic_uk END,
+        definition = CASE WHEN excluded.definition != '' THEN excluded.definition ELSE words.definition END,
+        translation = CASE WHEN excluded.translation != '' THEN excluded.translation ELSE words.translation END,
+        pos = CASE WHEN excluded.pos != '' THEN excluded.pos ELSE words.pos END,
+        collins = CASE WHEN excluded.collins > 0 THEN excluded.collins ELSE words.collins END,
+        oxford = CASE WHEN excluded.oxford = 1 THEN 1 ELSE words.oxford END,
+        tag = CASE WHEN excluded.tag != '' THEN excluded.tag ELSE words.tag END,
+        bnc = CASE WHEN excluded.bnc > 0 THEN excluded.bnc ELSE words.bnc END,
+        frq = CASE WHEN excluded.frq > 0 THEN excluded.frq ELSE words.frq END,
+        exchange = CASE WHEN excluded.exchange != '' THEN excluded.exchange ELSE words.exchange END,
+        etymology_summary = CASE WHEN excluded.etymology_summary != '' THEN excluded.etymology_summary ELSE words.etymology_summary END,
+        etymology_mnemonic = CASE WHEN excluded.etymology_mnemonic != '' THEN excluded.etymology_mnemonic ELSE words.etymology_mnemonic END,
+        cognates_json = CASE WHEN excluded.cognates_json != '[]' THEN excluded.cognates_json ELSE words.cognates_json END,
+        examples_json = CASE WHEN excluded.examples_json != '[]' THEN excluded.examples_json ELSE words.examples_json END,
+        updated_at = excluded.updated_at
+    `);
+
+    const insertLemma = this.db.prepare(
+      `INSERT OR IGNORE INTO word_forms (form, lemma) VALUES (?, ?)`,
+    );
+
+    const upsertBook = this.db.prepare(`
+      INSERT INTO wordbooks (
+        id, name, category, stage_label, description, source_ref, is_preset, sort_order, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'chrome-extension/data', 1, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        category = excluded.category,
+        stage_label = excluded.stage_label,
+        description = excluded.description,
+        sort_order = excluded.sort_order,
+        updated_at = excluded.updated_at
+    `);
+
+    const countBookWords = this.db.prepare(
+      `SELECT COUNT(*) AS cnt FROM wordbook_words WHERE book_id = ?`,
+    );
+    const deleteUnstudiedSeedWords = this.db.prepare(
+      `DELETE FROM wordbook_words WHERE book_id = ? AND status = 'new' AND review_count = 0 AND user_note = ''`,
+    );
+    const upsertBookWord = this.db.prepare(`
+      INSERT INTO wordbook_words (
+        book_id, word, order_index, chapter, status, lookup_count, review_count, next_review_at,
+        user_note, tags_json, source_title, source_url, source_domain, custom_context_en, custom_context_zh,
+        added_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'new', 1, 0, 0, '', '[]', '', '', 'ecdict-core-bundle', '', '', ?, ?)
+      ON CONFLICT(book_id, word) DO UPDATE SET
+        order_index = excluded.order_index,
+        chapter = excluded.chapter,
+        updated_at = excluded.updated_at
+    `);
+
+    const t0 = Date.now();
+    this.db.exec('BEGIN');
+    try {
+      for (const rawWord of dictKeys) {
+        const norm = normalizeDictWord(rawWord);
+        if (!norm) continue;
+        const row = dictObj[rawWord];
+        if (!Array.isArray(row)) continue;
+        const ph = String(row[0] || '');
+        const translation = String(row[1] || '');
+        const definition = String(row[2] || '');
+        const pos = String(row[3] || '');
+        const tag = String(row[4] || '');
+        const collins = Number(row[5] || 0);
+        const oxford = Number(row[6] || 0) === 1 ? 1 : 0;
+        const bnc = Number(row[7] || 0);
+        const frq = Number(row[8] || 0);
+        const exchange = String(row[9] || '');
+        const etymSummary = String(row[10] || '');
+        const etymMnemonic = String(row[11] || '');
+        const cognatesJson = Array.isArray(row[12]) ? JSON.stringify(row[12]) : '[]';
+        const examplesJson = Array.isArray(row[13]) ? JSON.stringify(row[13]) : '[]';
+
+        upsertWord.run(
+          norm,
+          stripWordKey(norm),
+          ph,
+          ph,
+          ph,
+          definition,
+          translation,
+          pos,
+          collins,
+          oxford,
+          tag,
+          bnc,
+          frq,
+          exchange,
+          etymSummary,
+          etymMnemonic,
+          cognatesJson,
+          examplesJson,
+          now,
+        );
+      }
+
+      for (const [form, lemma] of Object.entries(lemmasObj)) {
+        if (form && lemma) insertLemma.run(form, lemma);
+      }
+
+      booksList.forEach((book, bIdx) => {
+        if (!book?.id || !book?.name) return;
+        const stageLabel = stageLabelMap[book.id] || book.category || '考试词书';
+        const sortOrder = sortOrderMap[book.id] ?? 100 + bIdx;
+        upsertBook.run(
+          book.id,
+          book.name,
+          book.category || 'exam',
+          stageLabel,
+          book.description || '',
+          sortOrder,
+          now,
+          now,
+        );
+
+        const words = Array.isArray(book.words) ? book.words : [];
+        if (words.length === 0) return;
+
+        const existingCnt = Number((countBookWords.get(book.id) as { cnt?: number } | undefined)?.cnt || 0);
+        if (existingCnt < Math.floor(words.length * 0.5)) {
+          deleteUnstudiedSeedWords.run(book.id);
+          for (let i = 0; i < words.length; i++) {
+            const item = words[i];
+            const rawW = Array.isArray(item) ? item[0] : item;
+            const chapter = Array.isArray(item) ? String(item[1] || '') : '';
+            const norm = normalizeDictWord(String(rawW || ''));
+            if (!norm) continue;
+            // Ensure word exists in words table to satisfy FK even if edge case
+            if (!dictObj[norm] && !dictObj[String(rawW || '')]) {
+              upsertWord.run(norm, stripWordKey(norm), '', '', '', '', '', '', 0, 0, '', 0, 0, '', '', '', '[]', '[]', now);
+            }
+            upsertBookWord.run(book.id, norm, i + 1, chapter, now, now);
+          }
+        }
+      });
+
+      this.db.exec('COMMIT');
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch {
+        // non-fatal checkpoint
+      }
+      console.log(
+        `[ecdictDb] Hydrated SQLite from chrome-extension/data/ in ${Date.now() - t0}ms (${dictKeys.length} words, ${booksList.length} preset books).`,
+      );
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      console.warn('[ecdictDb] Hydration failed, keeping seed defaults:', err);
     }
   }
 

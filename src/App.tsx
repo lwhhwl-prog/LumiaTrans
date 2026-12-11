@@ -40,6 +40,7 @@ import {
 import { segmentMixedBilingualText } from './lib/bilingualTts';
 import {
   extractLookupEnglishWord,
+  extractTranslatedEnglishWord,
   loadEtymologyExpandedPref,
   saveEtymologyExpandedPref,
   subscribeEtymologyExpandedPref,
@@ -1010,6 +1011,7 @@ export default function App() {
       stopAudio();
 
       // Parallel single-word dual phonetics (+ etymology ONLY if user remembered expanded state; 0 AI tokens when folded)
+      const sourceLookupWord = extractLookupEnglishWord(text);
       void fetchWordInsightsForPopover(text, etymologyExpandedRef.current, chosenProvider);
 
       // O(1) true-LRU cache lookup for instant 0ms repeat translations & provider toggling
@@ -1023,6 +1025,12 @@ export default function App() {
         setTargetLang(cached.targetLang);
         setElapsedMs(0);
         setTranslating(false);
+        if (!sourceLookupWord && cached.targetLang.startsWith('en')) {
+          const translatedWord = extractTranslatedEnglishWord(cached.translatedText);
+          if (translatedWord) {
+            void fetchWordInsightsForPopover(translatedWord, etymologyExpandedRef.current, chosenProvider);
+          }
+        }
         return;
       }
 
@@ -1084,6 +1092,12 @@ export default function App() {
         setTargetLang(resolvedTargetLang);
         setElapsedMs(typeof data.elapsedMs === 'number' ? data.elapsedMs : null);
         setFallbackNotice(notice);
+        if (!sourceLookupWord && resolvedTargetLang.startsWith('en')) {
+          const translatedWord = extractTranslatedEnglishWord(data.translatedText);
+          if (translatedWord) {
+            void fetchWordInsightsForPopover(translatedWord, etymologyExpandedRef.current, resolvedProvider);
+          }
+        }
         setHistory((prev) => [
           {
             sourceText: text,
@@ -1550,7 +1564,7 @@ export default function App() {
 
     try {
       let verifiedBytes: Uint8Array<ArrayBuffer> | null = null;
-      let extVersion = '1.7.10';
+      let extVersion = '1.7.13';
       let verifiedCrc32 = '';
       let bundledBooks = 0;
       let bundledWords = 0;
@@ -2359,10 +2373,14 @@ export default function App() {
     etymologyExpandedRef.current = next;
     setEtymologyExpanded(next);
     saveEtymologyExpandedPref(next);
-    if (next && sourceText && (!wordInsights || wordInsights.etymology === null)) {
-      void fetchWordInsightsForPopover(sourceText, true, activePopoverProvider);
+    const targetWord =
+      wordInsights?.word ||
+      extractLookupEnglishWord(sourceText) ||
+      extractTranslatedEnglishWord(translatedText);
+    if (next && targetWord && (!wordInsights || wordInsights.etymology === null)) {
+      void fetchWordInsightsForPopover(targetWord, true, activePopoverProvider);
     }
-  }, [activePopoverProvider, fetchWordInsightsForPopover, sourceText, wordInsights]);
+  }, [activePopoverProvider, fetchWordInsightsForPopover, sourceText, translatedText, wordInsights]);
 
   const handleSelectPopoverCognate = useCallback(
     (cognateWord: string) => {
@@ -2392,6 +2410,14 @@ export default function App() {
       playTtsAudio(word, accent, { accentRole: accent });
     },
     [playTtsAudio],
+  );
+
+  const handleSpeakPopoverSentence = useCallback(
+    (text: string, lang: 'en-US' | 'en-GB' | 'zh-CN') => {
+      const resolvedLang = lang === 'zh-CN' ? 'zh-CN' : config.englishAccent === 'en-GB' ? 'en-GB' : 'en-US';
+      playTtsAudio(text, resolvedLang, {});
+    },
+    [config.englishAccent, playTtsAudio],
   );
 
   const handleSpeakPopover = useCallback(
@@ -2618,7 +2644,7 @@ export default function App() {
 
       <footer className="border-t border-slate-900/[0.06] dark:border-white/[0.08] py-8">
         <div className="mx-auto max-w-[1160px] px-6 lg:px-8 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <span>Lumina Translate v1.7.10 · Chrome Manifest V3 划词翻译扩展</span>
+          <span>Lumina Translate v1.7.13 · Chrome Manifest V3 划词翻译扩展</span>
           <span>DeepSeek · 有道 · 必应 · Google · Gemini · Qwen · 微软免费神经语音</span>
         </div>
       </footer>
@@ -2655,6 +2681,7 @@ export default function App() {
         onOpenSettings={handleOpenSettings}
         onSpeak={handleSpeakPopover}
         onSpeakAccent={handleSpeakPopoverAccent}
+        onSpeakSentence={handleSpeakPopoverSentence}
         onToggleEtymology={handleTogglePopoverEtymology}
         onSelectCognate={handleSelectPopoverCognate}
         onBackWordTrail={handleBackWordTrail}

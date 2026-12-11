@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Lumina Translate v1.7.10 — Offline Multi-Wordbook, Built-in ECDICT Dictionary & 4-Mode Study Workbench
+ * Lumina Translate v1.7.13 — Offline Multi-Wordbook, Built-in ECDICT Dictionary & 4-Mode Study Workbench
  * Loads bundled `data/wordbooks.json` (11 preset exam wordbooks, 54,840+ mappings incl. XDF TOEFL 词以类记 & TOEIC full)
  * and `data/ecdict-core.json` (38,600+ core ECDICT entries with 3,690+ mnemonics, 4,140+ bilingual examples & 58,153 lemmas)
  * directly from the extension package — 100% offline, instant pagination, 4-mode study & habit persistence.
@@ -177,42 +177,116 @@
 
   function speakWord(text, lang = 'en-US') {
     const clean = String(text || '').trim();
-    if (!clean) return;
+    if (!clean) return Promise.resolve();
     if (typeof window.__luminaSpeakText === 'function') {
-      void window.__luminaSpeakText(clean, lang);
-      return;
+      return Promise.resolve(window.__luminaSpeakText(clean, lang));
     }
     stopLocalWordAudio();
     const seq = localSpeakSeq;
     const isEnAccent = lang === 'en-GB' || lang === 'en-US';
-    void sendBg({
-      type: 'LUMINA_TTS',
-      payload: { text: clean, lang, ...(isEnAccent ? { englishAccent: lang } : {}) },
-    }).then((res) => {
-      if (seq !== localSpeakSeq) return;
-      const audioContent = res?.data?.audioContent;
-      if (res && res.ok && audioContent && !res.data?.fallbackToSystemTts) {
-        const rawMime = res.data.mimeType || 'audio/mpeg';
-        const mime = rawMime === 'audio/mp3' ? 'audio/mpeg' : rawMime;
-        const a = new Audio(`data:${mime};base64,${audioContent}`);
-        localAudio = a;
-        a.onended = () => {
-          if (localAudio === a) localAudio = null;
-        };
-        void a.play().catch(() => {
-          if (localAudio === a) localAudio = null;
-        });
-      } else if (typeof speechSynthesis !== 'undefined') {
-        try {
-          speechSynthesis.cancel();
-          const u = new SpeechSynthesisUtterance(clean);
-          u.lang = lang;
-          speechSynthesis.speak(u);
-        } catch {
-          // ignore
+    return new Promise((resolve) => {
+      void sendBg({
+        type: 'LUMINA_TTS',
+        payload: { text: clean, lang, ...(isEnAccent ? { englishAccent: lang } : {}) },
+      }).then((res) => {
+        if (seq !== localSpeakSeq) {
+          resolve();
+          return;
         }
-      }
+        const audioContent = res?.data?.audioContent;
+        if (res && res.ok && audioContent && !res.data?.fallbackToSystemTts) {
+          const rawMime = res.data.mimeType || 'audio/mpeg';
+          const mime = rawMime === 'audio/mp3' ? 'audio/mpeg' : rawMime;
+          const a = new Audio(`data:${mime};base64,${audioContent}`);
+          localAudio = a;
+          const done = () => {
+            if (localAudio === a) localAudio = null;
+            resolve();
+          };
+          a.onended = done;
+          a.onerror = done;
+          void a.play().catch(done);
+        } else if (typeof speechSynthesis !== 'undefined') {
+          try {
+            speechSynthesis.cancel();
+            const u = new SpeechSynthesisUtterance(clean);
+            u.lang = lang;
+            u.onend = () => resolve();
+            u.onerror = () => resolve();
+            speechSynthesis.speak(u);
+          } catch {
+            resolve();
+          }
+        } else {
+          resolve();
+        }
+      });
     });
+  }
+
+  let activeExampleSpeakBtn = null;
+  function createTtsSpeakerButton(text, lang, label) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'exam-ex-btn';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', '15');
+    svg.setAttribute('height', '15');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+    poly.setAttribute('points', '11 5 6 9 2 9 2 15 6 15 11 19 11 5');
+    const p1 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p1.setAttribute('d', 'M15.54 8.46a5 5 0 0 1 0 7.07');
+    const p2 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p2.setAttribute('d', 'M19.07 4.93a10 10 0 0 1 0 14.14');
+    svg.append(poly, p1, p2);
+    btn.appendChild(svg);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (activeExampleSpeakBtn && activeExampleSpeakBtn !== btn) {
+        activeExampleSpeakBtn.classList.remove('is-speaking');
+      }
+      activeExampleSpeakBtn = btn;
+      btn.classList.add('is-speaking');
+      void speakWord(text, lang).finally(() => {
+        btn.classList.remove('is-speaking');
+        if (activeExampleSpeakBtn === btn) activeExampleSpeakBtn = null;
+      });
+    });
+    return btn;
+  }
+
+  function appendExampleSentenceItem(container, ex, itemClass = 'exam-ex-item', zhClass = 'exam-word-ex-zh') {
+    if (!ex || (!ex.en && !ex.zh)) return;
+    const item = document.createElement('div');
+    item.className = itemClass;
+    if (ex.en) {
+      const enRow = document.createElement('div');
+      enRow.className = 'exam-ex-row';
+      const enText = document.createElement('div');
+      enText.className = 'exam-ex-text';
+      enText.textContent = ex.en;
+      enRow.append(enText, createTtsSpeakerButton(ex.en, 'en-US', '朗读英文例句'));
+      item.appendChild(enRow);
+    }
+    if (ex.zh) {
+      const zhRow = document.createElement('div');
+      zhRow.className = 'exam-ex-row';
+      const zhText = document.createElement('div');
+      zhText.className = `exam-ex-text ${zhClass}`;
+      zhText.textContent = ex.zh;
+      zhRow.append(zhText, createTtsSpeakerButton(ex.zh, 'zh-CN', '朗读中文例句'));
+      item.appendChild(zhRow);
+    }
+    container.appendChild(item);
   }
 
   function decodeRow(word) {
@@ -650,20 +724,9 @@
       const exWrap = document.createElement('div');
       exWrap.className = 'dict-examples';
       for (const ex of rec.examples.slice(0, 2)) {
-        const line = document.createElement('div');
-        line.className = 'dict-example-item';
-        const enLine = document.createElement('div');
-        enLine.textContent = ex.en || '';
-        line.appendChild(enLine);
-        if (ex.zh) {
-          const zhLine = document.createElement('div');
-          zhLine.className = 'dict-example-zh';
-          zhLine.textContent = ex.zh;
-          line.appendChild(zhLine);
-        }
-        exWrap.appendChild(line);
+        appendExampleSentenceItem(exWrap, ex, 'dict-example-item', 'dict-example-zh');
       }
-      dictDetailEl.appendChild(exWrap);
+      if (exWrap.childNodes.length > 0) dictDetailEl.appendChild(exWrap);
     }
 
     const belongs = wordToBooks.get(rec.word) || [];
@@ -938,19 +1001,16 @@
               .join(' ｜ ');
             extraBox.appendChild(etymEl);
           }
-          if (rec.examples && rec.examples[0]?.en) {
-            const exEl = document.createElement('div');
-            exEl.className = 'exam-word-ex';
-            const enDiv = document.createElement('div');
-            enDiv.textContent = rec.examples[0].en;
-            exEl.appendChild(enDiv);
-            if (rec.examples[0].zh) {
-              const zhDiv = document.createElement('div');
-              zhDiv.className = 'exam-word-ex-zh';
-              zhDiv.textContent = rec.examples[0].zh;
-              exEl.appendChild(zhDiv);
+          if (rec.examples && rec.examples.length > 0) {
+            const validExamples = rec.examples.filter((ex) => ex && (ex.en || ex.zh)).slice(0, 2);
+            if (validExamples.length > 0) {
+              const exEl = document.createElement('div');
+              exEl.className = 'exam-word-ex';
+              for (const ex of validExamples) {
+                appendExampleSentenceItem(exEl, ex, 'exam-ex-item', 'exam-word-ex-zh');
+              }
+              extraBox.appendChild(exEl);
             }
-            extraBox.appendChild(exEl);
           }
           card.appendChild(extraBox);
         }
@@ -1515,15 +1575,7 @@
     if (rec.examples && rec.examples[0]?.en) {
       const exBox = document.createElement('div');
       exBox.className = 'study-example-box';
-      const enDiv = document.createElement('div');
-      enDiv.textContent = rec.examples[0].en;
-      exBox.appendChild(enDiv);
-      if (rec.examples[0].zh) {
-        const zhDiv = document.createElement('div');
-        zhDiv.className = 'study-example-zh';
-        zhDiv.textContent = rec.examples[0].zh;
-        exBox.appendChild(zhDiv);
-      }
+      appendExampleSentenceItem(exBox, rec.examples[0], 'exam-ex-item', 'study-example-zh');
       card.appendChild(exBox);
     }
   }
@@ -1830,14 +1882,24 @@
     const exBox = document.createElement('div');
     exBox.className = 'study-example-box';
     exBox.style.fontSize = '16px';
+    const clozeEnRow = document.createElement('div');
+    clozeEnRow.className = 'exam-ex-row';
     const enDiv = document.createElement('div');
+    enDiv.className = 'exam-ex-text';
     enDiv.textContent = studyState.spellChecked ? cloze.en : maskWordInCloze(cloze.en, rec.word);
-    exBox.appendChild(enDiv);
-    if (studyState.clozeShowZh || studyState.spellChecked) {
+    clozeEnRow.appendChild(enDiv);
+    if (studyState.spellChecked && cloze.en) {
+      clozeEnRow.appendChild(createTtsSpeakerButton(cloze.en, 'en-US', '朗读完整英文例句'));
+    }
+    exBox.appendChild(clozeEnRow);
+    if ((studyState.clozeShowZh || studyState.spellChecked) && cloze.zh) {
+      const clozeZhRow = document.createElement('div');
+      clozeZhRow.className = 'exam-ex-row';
       const zhDiv = document.createElement('div');
-      zhDiv.className = 'study-example-zh';
+      zhDiv.className = 'exam-ex-text study-example-zh';
       zhDiv.textContent = cloze.zh;
-      exBox.appendChild(zhDiv);
+      clozeZhRow.append(zhDiv, createTtsSpeakerButton(cloze.zh, 'zh-CN', '朗读中文例句'));
+      exBox.appendChild(clozeZhRow);
     }
     card.appendChild(exBox);
 

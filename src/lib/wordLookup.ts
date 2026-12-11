@@ -11,6 +11,17 @@ export function extractLookupEnglishWord(raw: string): string | null {
   return cleaned;
 }
 
+export function extractTranslatedEnglishWord(raw: string): string | null {
+  const direct = extractLookupEnglishWord(raw);
+  if (direct) return direct;
+  const stripped = String(raw || '')
+    .trim()
+    .replace(/^[\s"'`“”‘’()[\]{}<>,.;:!?—–·]+|[\s"'`“”‘’()[\]{}<>,.;:!?—–·]+$/g, '')
+    .replace(/\s+/g, ' ');
+  const m = /^(?:a|an|the|to)\s+([A-Za-z][A-Za-z'-]{1,34})$/i.exec(stripped);
+  return m && m[1] ? m[1] : null;
+}
+
 export function isWordEtymologyEligible(word: string | null | undefined): boolean {
   if (!word) return false;
   if (word.length < 3) return false;

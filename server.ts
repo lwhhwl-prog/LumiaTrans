@@ -92,9 +92,9 @@ function getOfflineVocabPreparedZipEntries(): CachedOfflineVocabBundle {
   }
   const exported = db.exportChromeExtensionOfflineBundle();
 
-  // If the local full SQLite DB hasn't been built yet (e.g. fresh GitHub clone),
+  // If the local SQLite DB only has tiny starter seeds (< 5000 words),
   // fall back to the committed static extension dictionaries under chrome-extension/data/.
-  if (exported.stats.dictWordCount === 0) {
+  if (exported.stats.dictWordCount < 5000) {
     const staticWordbooksPath = path.join(EXTENSION_DIR, 'data', 'wordbooks.json');
     const staticCoreDictPath = path.join(EXTENSION_DIR, 'data', 'ecdict-core.json');
     if (fs.existsSync(staticWordbooksPath) && fs.existsSync(staticCoreDictPath)) {
@@ -124,10 +124,12 @@ function getOfflineVocabPreparedZipEntries(): CachedOfflineVocabBundle {
       }
       try {
         const dictParsed = JSON.parse(dictBuf.toString('utf-8')) as {
+          dict?: Record<string, unknown>;
           words?: Record<string, unknown>;
           lemmas?: Record<string, unknown>;
         };
-        dictWordCount = dictParsed.words ? Object.keys(dictParsed.words).length : 0;
+        const mapObj = dictParsed.dict || dictParsed.words;
+        dictWordCount = mapObj ? Object.keys(mapObj).length : 0;
         lemmaCount = dictParsed.lemmas ? Object.keys(dictParsed.lemmas).length : 0;
       } catch {
         // ignore stats parse error
@@ -2409,7 +2411,12 @@ async function startServer() {
       const style = ALLOWED_STYLES.has(req.body?.style) ? req.body.style : 'natural';
 
       const sourceLang = detectLanguageCode(text);
-      const resolvedTarget = sourceLang === requestedTarget && requestedTarget === 'zh-CN' ? 'en-US' : requestedTarget;
+      const resolvedTarget =
+        sourceLang.startsWith('zh') && requestedTarget.startsWith('zh')
+          ? 'en-US'
+          : sourceLang.startsWith('en') && requestedTarget.startsWith('en')
+            ? 'zh-CN'
+            : requestedTarget;
       const systemInstruction = buildSystemInstruction(resolvedTarget, style);
       const startedAt = Date.now();
 
@@ -3130,8 +3137,8 @@ async function startServer() {
               exampleSentenceZh: localRec!.examples![0].zh || '',
             })
           : fetchDualPhonetics(canonicalWord).then((remote) => ({
-              phoneticUk: localRec?.phoneticUk || localRec?.phonetic || remote.phoneticUk || '',
-              phoneticUs: localRec?.phoneticUs || localRec?.phonetic || remote.phoneticUs || '',
+              phoneticUk: remote.phoneticUk || localRec?.phoneticUk || localRec?.phonetic || '',
+              phoneticUs: remote.phoneticUs || localRec?.phoneticUs || localRec?.phonetic || '',
               quickTranslation: localRec?.translation?.replace(/\n+/g, '；') || remote.quickTranslation || '',
               exampleSentence: localRec?.examples?.[0]?.en || remote.exampleSentence || '',
               exampleSentenceZh: localRec?.examples?.[0]?.zh || remote.exampleSentenceZh || '',
@@ -3159,6 +3166,17 @@ async function startServer() {
 
       let finalExampleEn = phonetics.exampleSentence || localRec?.examples?.[0]?.en || '';
       let finalExampleZh = phonetics.exampleSentenceZh || localRec?.examples?.[0]?.zh || '';
+      if (finalExampleEn && !finalExampleZh) {
+        try {
+          finalExampleZh = (await callBingTranslate(finalExampleEn, 'zh-CN')).trim();
+        } catch {
+          try {
+            finalExampleZh = (await callGoogleFreeTranslate(finalExampleEn, 'zh-CN')).trim();
+          } catch {
+            finalExampleZh = '';
+          }
+        }
+      }
       if (!finalExampleEn) {
         const fb = buildFallbackExample(canonicalWord, localRec?.pos, localRec?.translation || phonetics.quickTranslation);
         finalExampleEn = fb.en;
@@ -3197,7 +3215,26 @@ async function startServer() {
         }
       }
 
-      const dictInfo = buildDictBadgeInfo(lookupWord, Boolean(localRec));
+      const builtDictInfo = buildDictBadgeInfo(lookupWord, Boolean(localRec));
+      const dictInfo =
+        builtDictInfo ||
+        (phonetics.quickTranslation
+          ? {
+              canonicalWord,
+              matchedViaLemma: false,
+              pos: '',
+              tag: '',
+              bnc: 0,
+              frq: 0,
+              collins: 0,
+              oxford: 0,
+              exchange: '',
+              definition: '',
+              translation: phonetics.quickTranslation.replace(/；/g, '\n'),
+              inBooks: [],
+              fromLocalSqlite: false,
+            }
+          : null);
 
       return res.json({
         word: canonicalWord,
@@ -4547,9 +4584,9 @@ async function startServer() {
     try {
       const manifestFile = await readExtensionFileCached('manifest.json');
       const m = JSON.parse(manifestFile.content) as { version?: string };
-      return m.version || '1.7.10';
+      return m.version || '1.7.13';
     } catch {
-      return '1.7.10';
+      return '1.7.13';
     }
   };
 
