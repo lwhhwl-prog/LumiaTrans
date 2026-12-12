@@ -1,0 +1,147 @@
+{
+  "schemaVersion": "lumina-shards-v2",
+  "dictVersion": "lumina-ext-ecdict-v1-e596ba85ed04d708",
+  "wordbooksVersion": "lumina-ext-wordbooks-v1-9e604929be2f9ed3",
+  "wordCount": 38626,
+  "lemmaCount": 58153,
+  "bookCount": 11,
+  "mappingCount": 54839,
+  "shards": {
+    "a": {
+      "words": 2395,
+      "lemmas": 3074,
+      "bytes": 713876
+    },
+    "b": {
+      "words": 2259,
+      "lemmas": 3736,
+      "bytes": 591226
+    },
+    "c": {
+      "words": 3610,
+      "lemmas": 5759,
+      "bytes": 1121540
+    },
+    "d": {
+      "words": 2289,
+      "lemmas": 3763,
+      "bytes": 680494
+    },
+    "e": {
+      "words": 1577,
+      "lemmas": 2239,
+      "bytes": 477880
+    },
+    "f": {
+      "words": 1648,
+      "lemmas": 2587,
+      "bytes": 479914
+    },
+    "g": {
+      "words": 1306,
+      "lemmas": 1932,
+      "bytes": 340170
+    },
+    "h": {
+      "words": 1582,
+      "lemmas": 2170,
+      "bytes": 400137
+    },
+    "i": {
+      "words": 1663,
+      "lemmas": 1900,
+      "bytes": 507903
+    },
+    "j": {
+      "words": 418,
+      "lemmas": 499,
+      "bytes": 96525
+    },
+    "k": {
+      "words": 376,
+      "lemmas": 521,
+      "bytes": 79803
+    },
+    "l": {
+      "words": 1350,
+      "lemmas": 1823,
+      "bytes": 354707
+    },
+    "m": {
+      "words": 2263,
+      "lemmas": 3006,
+      "bytes": 604843
+    },
+    "n": {
+      "words": 864,
+      "lemmas": 1069,
+      "bytes": 215293
+    },
+    "o": {
+      "words": 959,
+      "lemmas": 1755,
+      "bytes": 280911
+    },
+    "p": {
+      "words": 2900,
+      "lemmas": 4436,
+      "bytes": 904381
+    },
+    "q": {
+      "words": 160,
+      "lemmas": 266,
+      "bytes": 50326
+    },
+    "r": {
+      "words": 2063,
+      "lemmas": 4119,
+      "bytes": 673854
+    },
+    "s": {
+      "words": 4150,
+      "lemmas": 6857,
+      "bytes": 1277525
+    },
+    "t": {
+      "words": 1836,
+      "lemmas": 2897,
+      "bytes": 541740
+    },
+    "u": {
+      "words": 1036,
+      "lemmas": 1015,
+      "bytes": 230911
+    },
+    "v": {
+      "words": 604,
+      "lemmas": 776,
+      "bytes": 176705
+    },
+    "w": {
+      "words": 1086,
+      "lemmas": 1647,
+      "bytes": 274137
+    },
+    "x": {
+      "words": 21,
+      "lemmas": 25,
+      "bytes": 4236
+    },
+    "y": {
+      "words": 139,
+      "lemmas": 176,
+      "bytes": 31364
+    },
+    "z": {
+      "words": 72,
+      "lemmas": 106,
+      "bytes": 17690
+    },
+    "_": {
+      "words": 0,
+      "lemmas": 0,
+      "bytes": 35
+    }
+  },
+  "generatedAt": "2026-12-12T06:31:24.037Z"
+}

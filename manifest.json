@@ -1,0 +1,55 @@
+{
+  "manifest_version": 3,
+  "name": "Lumina Translate — 划词与双语文档翻译",
+  "short_name": "Lumina",
+  "version": "2.0.0",
+  "description": "工程化 Chrome MV3 划词与双语文档精读翻译扩展：全链路 SSE 流式翻译、自定义 OpenAI 兼容引擎、CSS.highlights 零侵入生词划线、双栏 PDF 智能重排、FSRS 记忆算法与 IndexedDB 毫秒级离线词典。",
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "activeTab",
+    "contextMenus",
+    "scripting",
+    "offscreen",
+    "declarativeNetRequest"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Lumina 划词翻译",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_page": "options.html",
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_end"
+    }
+  ],
+  "commands": {
+    "translate-selection": {
+      "suggested_key": {
+        "default": "Alt+T",
+        "mac": "Alt+T"
+      },
+      "description": "立即翻译当前选中文本"
+    }
+  }
+}
